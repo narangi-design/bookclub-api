@@ -4,6 +4,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from dotenv import load_dotenv
 import hmac
+import json
 import mimetypes
 import os
 import math
@@ -16,7 +17,7 @@ from PIL import Image
 
 from db import get_connection, get_data
 from auth import hash_password, create_access_token, get_current_user, verify_telegram_auth, is_chat_member
-from matching import find_match, fuzzy_find, dedup_book_ids, TITLE_MATCH_THRESHOLD, AUTHOR_MATCH_THRESHOLD
+from matching import find_match, fuzzy_find, dedup_book_ids, search_books, TITLE_MATCH_THRESHOLD, AUTHOR_MATCH_THRESHOLD
 from cover_search import find_covers
 
 load_dotenv()
@@ -524,6 +525,40 @@ def bot_search_books(q: str):
     return results
 
 
+@bot_router.get('/books/lookup')
+def bot_lookup_books(q: str):
+    """/search — every status, with enough detail for a self-contained answer.
+    Unlike /books/search above (strict title match for /remove)."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            SELECT b.id, b.title, a.name, b.status, b.added_at, b.elected_at, b.discussion_url,
+                   m.telegram_fullname, m.telegram_username
+            FROM books b
+            LEFT JOIN authors a ON a.id = b.author_id
+            LEFT JOIN members m ON m.id = b.added_by_member_id
+        """)
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
+
+    books = [
+        {
+            'id': r[0], 'title': r[1], 'author_name': r[2], 'status': r[3],
+            'added_at': r[4].isoformat() if r[4] else None,
+            'elected_at': r[5].isoformat() if r[5] else None,
+            'discussion_url': r[6] or None,
+            'added_by_fullname': r[7], 'added_by_username': r[8],
+        }
+        for r in rows
+    ]
+    status_order = {'to_read': 0, 'read': 1, 'removed': 2}
+    found = search_books(q, books)
+    found.sort(key=lambda b: (status_order.get(b['status'], 3), b['title'].lower()))
+    return found
+
+
 @bot_router.get('/books/{book_id}/covers')
 def bot_get_book_covers(book_id: int):
     conn = get_connection()
@@ -655,6 +690,71 @@ def bot_remove_book(book_id: int):
         conn.close()
 
 
+class TelegramUserData(BaseModel):
+    telegram_id: int
+    telegram_username: str | None = None
+    telegram_fullname: str | None = None
+
+class BotAddRecommendationData(BaseModel):
+    chat_id: int
+    message_id: int
+    text: str
+    # Telegram MessageEntity dicts as-is (offsets in UTF-16 code units) —
+    # the frontend rebuilds links/formatting from them, no HTML stored.
+    entities: list[dict] = []
+    message_date: datetime
+    author: TelegramUserData
+    saved_by: TelegramUserData
+
+@bot_router.post('/recommendations')
+def bot_add_recommendation(data: BotAddRecommendationData):
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        author_id = find_or_create_member(
+            cursor, data.author.telegram_id, data.author.telegram_username, data.author.telegram_fullname
+        )
+        saved_by_id = find_or_create_member(
+            cursor, data.saved_by.telegram_id, data.saved_by.telegram_username, data.saved_by.telegram_fullname
+        )
+        cursor.execute('''
+            INSERT INTO recommendations
+                (chat_id, message_id, author_member_id, saved_by_member_id, text, entities, message_date)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (chat_id, message_id) DO NOTHING
+            RETURNING id
+        ''', (
+            data.chat_id, data.message_id, author_id, saved_by_id,
+            data.text, json.dumps(data.entities), data.message_date,
+        ))
+        created = cursor.fetchone() is not None
+        conn.commit()
+        return {'created': created}
+    except Exception:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail='Не удалось сохранить рекомендацию')
+    finally:
+        conn.close()
+
+
+@bot_router.post('/survey/finalize')
+def bot_finalize_survey():
+    # Deferred import: finalize_survey.py imports SURVEY_YEAR/TIEBREAK_DURATION_DAYS
+    # from this module, so importing it back at module load time would be circular.
+    from finalize_survey import run_finalize_survey
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        result = run_finalize_survey(cursor)
+        conn.commit()
+        return result
+    except Exception:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail='Не удалось подвести итоги опроса')
+    finally:
+        conn.close()
+
+
 app.include_router(bot_router)
 
 
@@ -685,6 +785,36 @@ def get_award_events():
 @app.get('/api/members')
 def get_members(current_user: dict = Depends(get_current_user)):
     return get_data('members')
+
+
+@app.get('/api/recommendations')
+def get_recommendations(current_user: dict = Depends(get_current_user)):
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute('''
+            SELECT id, chat_id, message_id, author_member_id, saved_by_member_id,
+                   text, entities, message_date, created_at
+            FROM recommendations
+            ORDER BY message_date DESC
+        ''')
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
+    return [
+        {
+            'id': r[0],
+            # Same t.me/c/<chat id without -100>/<msg id> shape as the bot's /discussion links
+            'message_url': f'https://t.me/c/{str(r[1])[4:]}/{r[2]}',
+            'author_member_id': r[3],
+            'saved_by_member_id': r[4],
+            'text': r[5],
+            'entities': r[6],
+            'message_date': r[7].isoformat(),
+            'created_at': r[8].isoformat(),
+        }
+        for r in rows
+    ]
 
 
 # --- Survey ("Книга года") ---

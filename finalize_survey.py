@@ -1,13 +1,14 @@
-"""One-off, run manually once after SURVEY_DEADLINE has passed: aggregates
-survey_response_books into award_votes/award_events for SURVEY_YEAR, so the
-existing AwardCard dashboard component picks the year up. Creates a
-survey_tiebreaks row (candidates only, no winner yet) for any category where
-two or more books are tied for the most votes — run close_tiebreak.py after
-that tiebreak's own deadline passes.
+"""Aggregates survey_response_books into award_votes/award_events for
+SURVEY_YEAR, so the existing AwardCard dashboard component picks the year
+up. Creates a survey_tiebreaks row (candidates only, no winner yet) for any
+category where two or more books are tied for the most votes — run
+close_tiebreak.py after that tiebreak's own deadline passes.
 
-`run_finalize_survey(cursor)` is the reusable core — no printing, no
-connection lifecycle, returns a status dict — kept apart from the CLI
-wrapper in `main()` so the same logic can be reused without duplicating it.
+`run_finalize_survey(cursor)` is the reusable core, called both by this
+file's CLI (`python finalize_survey.py`, run manually) and by
+`POST /api/bot/survey/finalize` in main.py (triggered by the bot's
+/finalize command) — same logic, two entry points, so it can be run either
+way without duplicating it.
 
 NOT a blind delete+reinsert on every run — see the early-exit checks below.
 A naive rerun would wipe out round2_votes/is_winner already written by

@@ -1,5 +1,5 @@
 import pytest
-from matching import find_match, fuzzy_find, TITLE_MATCH_THRESHOLD, AUTHOR_MATCH_THRESHOLD
+from matching import find_match, fuzzy_find, search_books, TITLE_MATCH_THRESHOLD, AUTHOR_MATCH_THRESHOLD
 
 
 # ─── fuzzy_find ──────────────────────────────────────────────────────────────
@@ -77,3 +77,47 @@ class TestFindMatch:
 
     def test_title_threshold_lower_than_author(self):
         assert TITLE_MATCH_THRESHOLD < AUTHOR_MATCH_THRESHOLD
+
+
+# ─── search_books ────────────────────────────────────────────────────────────
+
+class TestSearchBooks:
+    BOOKS = [
+        {'id': 1, 'title': 'Бойцовский клуб', 'author_name': 'Чак Паланик'},
+        {'id': 2, 'title': 'Удушье', 'author_name': 'Чак Паланик'},
+        {'id': 3, 'title': 'Братья Карамазовы', 'author_name': 'Фёдор Достоевский'},
+        {'id': 4, 'title': 'Клуб любителей книг', 'author_name': None},
+    ]
+
+    def _ids(self, query):
+        return [b['id'] for b in search_books(query, self.BOOKS)]
+
+    def test_author_surname(self):
+        assert self._ids('паланик') == [1, 2]
+
+    def test_case_and_yo_insensitive(self):
+        assert self._ids('ФЕДОР') == [3]
+
+    def test_title_substring(self):
+        assert self._ids('клуб') == [1, 4]
+
+    def test_all_words_must_match(self):
+        assert self._ids('клуб паланик') == [1]
+
+    def test_inflected_surname(self):
+        assert self._ids('паланика') == [1, 2]
+        assert self._ids('достоевскому') == [3]
+
+    def test_typo(self):
+        assert self._ids('поланик') == [1, 2]
+
+    def test_exact_hits_suppress_fuzzy(self):
+        # 'удушье' is a substring hit, fuzzy pass must not add anything else
+        assert self._ids('удушье') == [2]
+
+    def test_no_match(self):
+        assert self._ids('толстой') == []
+
+    def test_empty_query(self):
+        assert self._ids('  ') == []
+        assert self._ids('!!!') == []

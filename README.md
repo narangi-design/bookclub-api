@@ -30,6 +30,7 @@ Part of the [Book Club](https://github.com/stars/narangi-design/lists/book-club)
 | GET | `/api/polls` | All polls |
 | GET | `/api/poll-votes` | All votes |
 | GET | `/api/members` | All members (auth) |
+| GET | `/api/recommendations` | Saved chat recommendations (auth) |
 | GET | `/api/survey/meta`, `/candidates`, `/open-texts`, `/tiebreaks` | Book of the Year survey: status, candidates, results |
 | GET/PUT | `/api/survey/response`, `/api/survey/tiebreaks/{category}/vote` | Own survey answers / tiebreak vote (auth) |
 | GET | `/api/award-votes` | Award votes |
@@ -47,6 +48,7 @@ Part of the [Book Club](https://github.com/stars/narangi-design/lists/book-club)
 | POST | `/books` | Add a book nomination |
 | DELETE | `/books/{id}` | Remove a nomination |
 | GET | `/books/search` | Search nominations by title |
+| GET | `/books/lookup` | Search all books (any status) for `/search` |
 | PUT | `/books/{id}/cover` | Upload cover image bytes |
 | GET | `/books/without-cover` | Books missing a cover image |
 | GET | `/books/recently-read` | Recently read books without a discussion recording |
@@ -56,6 +58,8 @@ Part of the [Book Club](https://github.com/stars/narangi-design/lists/book-club)
 | GET | `/members/{telegram_id}/books` | A member's nominations |
 | POST | `/polls` | Create a poll record |
 | POST | `/polls/results` | Save poll results, detect winner or tie |
+| POST | `/recommendations` | Save a chat message as a recommendation |
+| POST | `/survey/finalize` | Tally the Book of the Year survey |
 
 ---
 
