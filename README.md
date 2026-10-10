@@ -29,10 +29,13 @@ Part of the [Book Club](https://github.com/stars/narangi-design/lists/book-club)
 | GET | `/api/authors` | All authors |
 | GET | `/api/polls` | All polls |
 | GET | `/api/poll-votes` | All votes |
-| GET | `/api/members` | All members |
+| GET | `/api/members` | All members (auth) |
+| GET | `/api/survey/meta`, `/candidates`, `/open-texts`, `/tiebreaks` | Book of the Year survey: status, candidates, results |
+| GET/PUT | `/api/survey/response`, `/api/survey/tiebreaks/{category}/vote` | Own survey answers / tiebreak vote (auth) |
 | GET | `/api/award-votes` | Award votes |
 | GET | `/api/award-events` | Award events |
-| POST | `/api/auth/login` | Log in |
+| POST | `/api/auth/login` | Log in with password (fallback) |
+| POST | `/api/auth/telegram-login` | Log in with Telegram (club chat members only) |
 | GET | `/api/auth/me` | Current user |
 | PUT | `/api/auth/me` | Update profile |
 
@@ -44,6 +47,7 @@ Part of the [Book Club](https://github.com/stars/narangi-design/lists/book-club)
 | POST | `/books` | Add a book nomination |
 | DELETE | `/books/{id}` | Remove a nomination |
 | GET | `/books/search` | Search nominations by title |
+| PUT | `/books/{id}/cover` | Upload cover image bytes |
 | GET | `/books/without-cover` | Books missing a cover image |
 | GET | `/books/recently-read` | Recently read books without a discussion recording |
 | PUT | `/books/{id}/cover_url` | Save chosen cover URL |
@@ -57,18 +61,22 @@ Part of the [Book Club](https://github.com/stars/narangi-design/lists/book-club)
 
 ## Getting started
 
-**Prerequisites:** Python 3.11+
+In production the API runs as the `api` service of the project's `docker compose` stack on a VPS, next to a `postgres` service.
+
+**Local prerequisites:** Python 3.11+
 
 ```bash
 pip install -r requirements.txt
 uvicorn main:app --reload
 ```
 
-Required `.env`:
+Env vars:
 ```
 DATABASE_URL=
 BOT_SECRET=
-JWT_SECRET=
+JWT_SECRET_KEY=
+BOT_TOKEN=              # same bot as bookclub-chatbot, for Telegram login
+TELEGRAM_CHAT_ID=       # optional — unset disables Telegram login
 GOOGLE_BOOKS_API_KEY=
 ALLOWED_ORIGINS=http://localhost:5173
 COVERS_DIR=             # optional, defaults to ./covers
@@ -117,5 +125,7 @@ main.py         # All endpoints
 auth.py         # JWT auth
 db.py           # DB connection
 matching.py     # Fuzzy string matching
+survey.py       # Book of the Year survey helpers
+finalize_survey.py, close_tiebreak.py, prepare_survey_candidates.py  # one-off survey scripts
 cover_search.py # Cover lookup via Google Books and LitRes
 ```

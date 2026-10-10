@@ -11,18 +11,19 @@ Part of a 3-repo project: this API, a Telegram bot (`bookclub-chatbot`) that dri
 ## Commands
 
 ```bash
-pip install -r requirements.txt          # runtime deps only
-pip install -r requirements-dev.txt      # runtime + pytest, for running tests
-uvicorn main:app --reload          # run locally, http://localhost:8000
+# tests: deps aren't installed on the VPS host and pytest isn't in the image, so run
+# from the parent dir in a throwaway container (see root ../CLAUDE.md); append a
+# file or node id to the pytest call for a single test
+docker run --rm -u root -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD/bookclub-api:/app" --entrypoint sh bookclub-api -c "pip install -q pytest==9.0.3; python -m pytest -q -p no:cacheprovider"
 
-pytest                              # run all tests
-pytest test_matching.py             # single file
-pytest test_matching.py::TestFindMatch::test_exact_match_case_insensitive  # single test
+# prod (this VPS — see the root ../CLAUDE.md), run from the parent dir:
+docker compose build api && docker compose up -d api
+docker compose exec api python finalize_survey.py         # one-off scripts run inside the container
 ```
 
 No lint/format tooling is configured in this repo.
 
-Required `.env` (note: the code reads `JWT_SECRET_KEY`, not `JWT_SECRET` as an older README section says):
+Env vars (in prod they come from the root `../.env` via `docker-compose.yml`, which builds `DATABASE_URL` pointing at the `postgres` service):
 ```
 DATABASE_URL=
 JWT_SECRET_KEY=
@@ -39,18 +40,21 @@ API_URL=                # only used by cover_search.py's dev CLI
 
 ## Architecture
 
-Everything lives in five flat modules — there's no package structure to navigate:
+Flat modules, no package structure:
 
 - **main.py** — the entire route surface. One `FastAPI()` app plus one `APIRouter(prefix='/api/bot', dependencies=[Depends(verify_bot_secret)])` mounted into it. Deployed via Docker on a VPS, served directly by uvicorn (`CMD ["uvicorn", "main:app", ...]` in the Dockerfile) — no serverless adapter involved.
 - **db.py** — `get_connection()` opens a fresh `psycopg2` connection per call (no pooling). `get_data(table_name)` is a generic `SELECT *` used by the simple public list endpoints.
 - **auth.py** — JWT auth for the dashboard's protected endpoints (`get_current_user` dependency, `HTTPBearer`). Passwords are SHA-256 (unsalted) via `hash_password`, not bcrypt — this is existing behavior, don't "fix" it as a drive-by.
 - **matching.py** — rapidfuzz-based fuzzy matching (`find_match`: exact case-insensitive match first, then `fuzzy_find` via `token_sort_ratio`). `TITLE_MATCH_THRESHOLD` (90) and `AUTHOR_MATCH_THRESHOLD` (93) are deliberately different — see `test_matching.py`'s Сорокин/Серкин tests for why the author threshold is tuned tighter (a lower threshold would confuse two distinct real author names that score ~90% similar).
+- **survey.py** — pure helpers for the Book of the Year survey (tallying, discussion-year heuristic), unit-tested in `test_survey.py`.
+- **One-off scripts** (run by hand, see each docstring): `prepare_survey_candidates.py` (before the survey opens), `finalize_survey.py` (after the survey deadline, aggregates results), `close_tiebreak.py` (after a tiebreak deadline).
 - **cover_search.py** — cover lookup: tries Google Books first, falls back to LitRes (scraped via a `__NEXT_DATA__` JSON blob, requires `LITRES_COOKIES`) only if Google returns nothing. Also has a `python cover_search.py <book_id>` dev CLI that hits a running API (`API_URL`) to look up a book and print candidate covers.
 
 ### Two audiences, two auth schemes, in one app
 
-- **Public endpoints** (`GET /api/books`, `/authors`, `/polls`, `/poll-votes`, `/award-votes`, `/award-events`) — no auth, read-only, thin wrappers over `get_data()`.
-- **Protected endpoints** (`GET/PUT /api/auth/me`, `GET /api/members`) — JWT bearer auth via `get_current_user`, used by the dashboard's logged-in views.
+- **Public endpoints** (`GET /api/books`, `/authors`, `/polls`, `/poll-votes`, `/award-votes`, `/award-events`, and the survey's `/api/survey/meta`, `/candidates`, `/open-texts`, `/tiebreaks`) — no auth, read-only (the plain list ones are thin wrappers over `get_data()`).
+- **Auth endpoints** — `POST /api/auth/login` (password, fallback) and `POST /api/auth/telegram-login` (Telegram login, gated on `getChatMember` in `TELEGRAM_CHAT_ID`), both issuing the same JWT.
+- **Protected endpoints** (`GET/PUT /api/auth/me`, `GET /api/members`, `GET/PUT /api/survey/response`, `GET/PUT /api/survey/tiebreaks/{category}/vote`) — JWT bearer auth via `get_current_user`, used by the dashboard's logged-in views. The survey ones additionally require a resolved `member_id`.
 - **Bot endpoints** (`/api/bot/...`) — shared-secret auth via the `x-bot-secret` header (`verify_bot_secret`, checked with `hmac.compare_digest`), called only by the Telegram bot. This is where almost all the write logic and business rules live.
 
 ### Member identity resolution
@@ -83,4 +87,5 @@ Covers are always downloaded and re-saved to local disk (`_upload_to_storage` in
 
 - DB access throughout is raw `psycopg2` with manually opened/closed connections in `try/finally` — no ORM, no connection pooling, no context-manager helper. Match this style rather than introducing one for a single new endpoint.
 - Write endpoints in main.py all follow the same shape: open conn/cursor, `try` the work, `commit`, `except Exception: rollback` + generic Russian `HTTPException(500, ...)`, `finally: conn.close()`. `HTTPException`s raised intentionally (e.g. 404s) are re-raised before the generic except.
-- Tests (`test_matching.py`, `test_polls.py`) currently cover only `matching.py`'s pure functions — there's no DB fixture/mocking setup for testing the route handlers themselves.
+- Schema lives in the root `../db/init.sql`, which only runs on an empty DB volume — a new table/column must also be applied to the live DB by hand (see root CLAUDE.md).
+- Tests (`test_matching.py`, `test_polls.py`, `test_survey.py`) cover only pure functions — there's no DB fixture/mocking setup for testing the route handlers themselves.
