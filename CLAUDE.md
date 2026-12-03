@@ -46,14 +46,14 @@ Flat modules, no package structure:
 - **auth.py** — JWT auth for the dashboard's protected endpoints (`get_current_user` dependency, `HTTPBearer`). Passwords are SHA-256 (unsalted) via `hash_password`, not bcrypt — this is existing behavior, don't "fix" it as a drive-by.
 - **matching.py** — rapidfuzz-based fuzzy matching (`find_match`: exact case-insensitive match first, then `fuzzy_find` via `token_sort_ratio`). `TITLE_MATCH_THRESHOLD` (90) and `AUTHOR_MATCH_THRESHOLD` (93) are deliberately different — see `test_matching.py`'s Сорокин/Серкин tests for why the author threshold is tuned tighter (a lower threshold would confuse two distinct real author names that score ~90% similar).
 - **survey.py** — pure helpers for the Book of the Year survey (tallying, discussion-year heuristic), unit-tested in `test_survey.py`.
-- **One-off scripts** (run by hand, see each docstring): `prepare_survey_candidates.py` (before the survey opens), `finalize_survey.py` (aggregate results; its `run_finalize_survey` core is also behind `POST /api/bot/survey/finalize` for the bot's `/finalize`), `close_tiebreak.py` (after a tiebreak deadline).
+- **One-off scripts** (run by hand, see each docstring): `prepare_survey_candidates.py` (before the survey opens), `finalize_survey.py` (aggregate results; its `run_finalize_survey` core is also behind `POST /api/bot/survey/finalize` for the bot's `/finalize`), `close_tiebreak.py` (after the "Книга года" second round's deadline — the anti-award never has one).
 - **cover_search.py** — cover lookup: tries Google Books first, falls back to LitRes (public JSON search API `api.litres.ru/foundation/api/search`, no auth) only if Google returns nothing. Also has a `python cover_search.py <book_id>` dev CLI that hits a running API (`API_URL`) to look up a book and print candidate covers.
 
 ### Two audiences, two auth schemes, in one app
 
-- **Public endpoints** (`GET /api/books`, `/authors`, `/polls`, `/poll-votes`, `/award-votes`, `/award-events`, and the survey's `/api/survey/meta`, `/candidates`, `/open-texts`, `/tiebreaks`) — no auth, read-only (the plain list ones are thin wrappers over `get_data()`).
+- **Public endpoints** (`GET /api/books`, `/authors`, `/polls`, `/poll-votes`, `/award-votes`, `/award-events`, and the survey's `/api/survey/meta`, `/candidates`, `/open-texts`, `/tiebreak`) — no auth, read-only (the plain list ones are thin wrappers over `get_data()`).
 - **Auth endpoints** — `POST /api/auth/login` (password, fallback) and `POST /api/auth/telegram-login` (Telegram login, gated on `getChatMember` in `TELEGRAM_CHAT_ID`), both issuing the same JWT.
-- **Protected endpoints** (`GET/PUT /api/auth/me`, `GET /api/members`, `GET /api/recommendations`, `GET/PUT /api/survey/response`, `GET/PUT /api/survey/tiebreaks/{category}/vote`) — JWT bearer auth via `get_current_user`, used by the dashboard's logged-in views. The survey ones additionally require a resolved `member_id`.
+- **Protected endpoints** (`GET/PUT /api/auth/me`, `GET /api/members`, `GET /api/recommendations`, `GET/PUT /api/survey/response`, `GET/PUT /api/survey/tiebreak/vote`) — JWT bearer auth via `get_current_user`, used by the dashboard's logged-in views. The survey ones additionally require a resolved `member_id`.
 - **Bot endpoints** (`/api/bot/...`) — shared-secret auth via the `x-bot-secret` header (`verify_bot_secret`, checked with `hmac.compare_digest`), called only by the Telegram bot. This is where almost all the write logic and business rules live.
 
 ### Member identity resolution

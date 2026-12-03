@@ -986,32 +986,30 @@ def get_survey_open_texts(year: int | None = None):
     return [r[0] for r in rows]
 
 
-@app.get('/api/survey/tiebreaks')
-def get_survey_tiebreaks():
+# Second round: only ever for "Книга года" (the anti-award never has one —
+# tied anti-books share the place), so at most one per year.
+@app.get('/api/survey/tiebreak')
+def get_survey_tiebreak():
     conn = get_connection()
     cursor = conn.cursor()
     try:
-        cursor.execute(
-            'SELECT id, category, deadline, resolved FROM survey_tiebreaks WHERE year = %s',
-            (SURVEY_YEAR,),
-        )
-        rows = cursor.fetchall()
-        result = []
-        for tb_id, category, deadline, resolved in rows:
-            cursor.execute('SELECT book_id FROM survey_tiebreak_candidates WHERE tiebreak_id = %s', (tb_id,))
-            result.append({
-                'category': category,
-                'deadline': deadline.isoformat(),
-                'candidate_book_ids': [r[0] for r in cursor.fetchall()],
-                'resolved': resolved,
-            })
+        cursor.execute('SELECT id, deadline, resolved FROM survey_tiebreaks WHERE year = %s', (SURVEY_YEAR,))
+        row = cursor.fetchone()
+        if not row:
+            return None
+        tb_id, deadline, resolved = row
+        cursor.execute('SELECT book_id FROM survey_tiebreak_candidates WHERE tiebreak_id = %s', (tb_id,))
+        return {
+            'deadline': deadline.isoformat(),
+            'candidate_book_ids': [r[0] for r in cursor.fetchall()],
+            'resolved': resolved,
+        }
     finally:
         conn.close()
-    return result
 
 
-@app.get('/api/survey/tiebreaks/{category}/vote')
-def get_tiebreak_vote(category: str, current_user: dict = Depends(get_current_user)):
+@app.get('/api/survey/tiebreak/vote')
+def get_tiebreak_vote(current_user: dict = Depends(get_current_user)):
     conn = get_connection()
     cursor = conn.cursor()
     try:
@@ -1021,9 +1019,9 @@ def get_tiebreak_vote(category: str, current_user: dict = Depends(get_current_us
             SELECT tv.book_id
             FROM survey_tiebreak_votes tv
             JOIN survey_tiebreaks tb ON tb.id = tv.tiebreak_id
-            WHERE tb.year = %s AND tb.category = %s AND tv.member_id = %s
+            WHERE tb.year = %s AND tv.member_id = %s
             ''',
-            (SURVEY_YEAR, category, member_id),
+            (SURVEY_YEAR, member_id),
         )
         row = cursor.fetchone()
     finally:
@@ -1034,15 +1032,15 @@ def get_tiebreak_vote(category: str, current_user: dict = Depends(get_current_us
 class TiebreakVoteData(BaseModel):
     book_id: int
 
-@app.put('/api/survey/tiebreaks/{category}/vote')
-def put_tiebreak_vote(category: str, data: TiebreakVoteData, current_user: dict = Depends(get_current_user)):
+@app.put('/api/survey/tiebreak/vote')
+def put_tiebreak_vote(data: TiebreakVoteData, current_user: dict = Depends(get_current_user)):
     conn = get_connection()
     cursor = conn.cursor()
     try:
         member_id = require_member(cursor, current_user)
         cursor.execute(
-            'SELECT id, deadline FROM survey_tiebreaks WHERE year = %s AND category = %s',
-            (SURVEY_YEAR, category),
+            'SELECT id, deadline FROM survey_tiebreaks WHERE year = %s',
+            (SURVEY_YEAR,),
         )
         row = cursor.fetchone()
         if not row:

@@ -30,8 +30,8 @@ Part of the [Book Club](https://github.com/stars/narangi-design/lists/book-club)
 | GET | `/api/poll-votes` | All votes |
 | GET | `/api/members` | All members (auth) |
 | GET | `/api/recommendations` | Saved chat recommendations (auth) |
-| GET | `/api/survey/meta`, `/candidates`, `/open-texts`, `/tiebreaks` | Book of the Year survey: status, candidates, results |
-| GET/PUT | `/api/survey/response`, `/api/survey/tiebreaks/{category}/vote` | Own survey answers / tiebreak vote (auth) |
+| GET | `/api/survey/meta`, `/candidates`, `/open-texts`, `/tiebreak` | Book of the Year survey: status, candidates, results |
+| GET/PUT | `/api/survey/response`, `/api/survey/tiebreak/vote` | Own survey answers / second-round vote (auth) |
 | GET | `/api/award-votes` | Award votes |
 | GET | `/api/award-events` | Award events |
 | POST | `/api/auth/login` | Log in with password (fallback) |
