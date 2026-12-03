@@ -28,12 +28,7 @@ POLL_RECENCY_BOOST = 90
 
 # Book of the Year survey — hardcoded for this year, see prepare_survey_candidates.py
 # for how survey_candidates gets populated before the survey opens.
-# TEMP for testing: 2022 instead of 2026 so the heuristic/finalize_survey.py flow
-# can be tested against real, already-complete data — 2022 has no existing
-# award_votes/award_events rows (unlike 2023-2025), so finalize_survey.py can
-# actually run instead of hitting its "already closed" guard. Switch back to
-# 2026 before launch.
-SURVEY_YEAR = 2022
+SURVEY_YEAR = 2026
 SURVEY_DEADLINE = datetime(2027, 1, 10, 23, 59, 59, tzinfo=timezone.utc)
 TIEBREAK_DURATION_DAYS = 2
 
