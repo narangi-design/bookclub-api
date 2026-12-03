@@ -15,7 +15,6 @@ Part of the [Book Club](https://github.com/stars/narangi-design/lists/book-club)
 - **httpx** — cover image downloading
 - **rapidfuzz** — fuzzy title and author matching
 - **python-jose** — JWT auth
-- **beautifulsoup4** — LitRes cover scraping
 
 ---
 

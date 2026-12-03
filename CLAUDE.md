@@ -31,7 +31,6 @@ BOT_SECRET=
 BOT_TOKEN=              # same Telegram bot token as bookclub-chatbot — used to verify Login Widget payloads and call getChatMember
 TELEGRAM_CHAT_ID=       # optional — the club's group chat id; unset means Telegram login is disabled and only password login works
 GOOGLE_BOOKS_API_KEY=
-LITRES_COOKIES=        # JSON dict of cookies, optional — enables LitRes cover fallback
 ALLOWED_ORIGINS=http://localhost:5173
 COVERS_DIR=             # optional, defaults to ./covers
 PUBLIC_API_URL=         # optional, defaults to http://localhost:8000 — must be the browser-reachable API URL, used to build absolute cover_url values
@@ -48,7 +47,7 @@ Flat modules, no package structure:
 - **matching.py** — rapidfuzz-based fuzzy matching (`find_match`: exact case-insensitive match first, then `fuzzy_find` via `token_sort_ratio`). `TITLE_MATCH_THRESHOLD` (90) and `AUTHOR_MATCH_THRESHOLD` (93) are deliberately different — see `test_matching.py`'s Сорокин/Серкин tests for why the author threshold is tuned tighter (a lower threshold would confuse two distinct real author names that score ~90% similar).
 - **survey.py** — pure helpers for the Book of the Year survey (tallying, discussion-year heuristic), unit-tested in `test_survey.py`.
 - **One-off scripts** (run by hand, see each docstring): `prepare_survey_candidates.py` (before the survey opens), `finalize_survey.py` (aggregate results; its `run_finalize_survey` core is also behind `POST /api/bot/survey/finalize` for the bot's `/finalize`), `close_tiebreak.py` (after a tiebreak deadline).
-- **cover_search.py** — cover lookup: tries Google Books first, falls back to LitRes (scraped via a `__NEXT_DATA__` JSON blob, requires `LITRES_COOKIES`) only if Google returns nothing. Also has a `python cover_search.py <book_id>` dev CLI that hits a running API (`API_URL`) to look up a book and print candidate covers.
+- **cover_search.py** — cover lookup: tries Google Books first, falls back to LitRes (public JSON search API `api.litres.ru/foundation/api/search`, no auth) only if Google returns nothing. Also has a `python cover_search.py <book_id>` dev CLI that hits a running API (`API_URL`) to look up a book and print candidate covers.
 
 ### Two audiences, two auth schemes, in one app
 

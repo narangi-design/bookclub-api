@@ -1,9 +1,7 @@
 import httpx
-import json
 import os
 import re
 import sys
-from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from rapidfuzz import fuzz
 
@@ -11,7 +9,7 @@ load_dotenv()
 
 GOOGLE_BOOKS_API_KEY = os.getenv('GOOGLE_BOOKS_API_KEY')
 GOOGLE_BOOKS_URL = 'https://www.googleapis.com/books/v1/volumes'
-LITRES_COOKIES: dict = json.loads(os.getenv('LITRES_COOKIES', '{}'))
+LITRES_SEARCH_URL = 'https://api.litres.ru/foundation/api/search'
 
 TITLE_MATCH_THRESHOLD = 70
 
@@ -74,37 +72,23 @@ def _search_google(title: str) -> list[dict]:
         return []
 
 
-def _search_litres(title: str, author: str | None) -> list[dict]:
-    if not LITRES_COOKIES:
-        return []
-    q = f'{author} - {title}' if author else title
+def _search_litres(title: str) -> list[dict]:
+    # The public JSON search API, not the www.litres.ru/search/ page — that one
+    # now sits behind a DDoS-Guard JS challenge (403 even with session cookies).
+    # Title only: the API returns nothing for "author title" style queries.
     try:
         r = httpx.get(
-            'https://www.litres.ru/search/',
-            params={'q': q},
-            cookies=LITRES_COOKIES,
+            LITRES_SEARCH_URL,
+            params={'q': title, 'types': 'text_book', 'limit': 10},
             headers={'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'},
             timeout=10,
         )
-        soup = BeautifulSoup(r.text, 'html.parser')
-        script = soup.find('script', id='__NEXT_DATA__')
-        if not script:
-            return []
-        data = json.loads(script.text)
-        state = json.loads(data['props']['pageProps']['initialState'])
-        search_data = next(
-            (v for k, v in state['rtkqApi']['queries'].items() if 'getSearchData' in k),
-            None,
-        )
-        if not search_data:
-            return []
         results = []
-        for book in search_data['data']['data']:
+        for book in r.json()['payload']['data']:
             instance = book.get('instance', {})
             if _title_score(title, instance.get('title', '')) < TITLE_MATCH_THRESHOLD:
                 continue
-            cover_path = instance.get('cover_url', '')
-            cover_id = _litres_cover_id(cover_path)
+            cover_id = _litres_cover_id(instance.get('cover_url') or '')
             if cover_id:
                 results.append({'source': COVER_LITRES, 'ref_id': cover_id, 'url': _litres_url(cover_id)})
         return results
@@ -116,7 +100,7 @@ def find_covers(title: str, author: str | None) -> list[dict]:
     """Returns list of {source, ref_id, url}. Tries Google Books first, falls back to Litres."""
     covers = _search_google(title)
     if not covers:
-        covers = _search_litres(title, author)
+        covers = _search_litres(title)
     return covers
 
 
