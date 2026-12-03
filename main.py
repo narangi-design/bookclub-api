@@ -772,7 +772,25 @@ def get_award_votes():
 
 @app.get('/api/award-events')
 def get_award_events():
-    return get_data('award_events')
+    # avg_books_read: mean of the survey's "сколько книг прочитали" answers for
+    # that year, null where the year has no stored answers (2023). award_events
+    # rows exist only for finalized years, so this never leaks an open survey.
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute('''
+            SELECT e.year, e.total_voters,
+                   (SELECT round(avg(r.books_read_count), 1)::float
+                    FROM survey_responses r
+                    WHERE r.year = e.year AND r.books_read_count IS NOT NULL) AS avg_books_read
+            FROM award_events e
+            ORDER BY e.year
+        ''')
+        columns = [desc[0] for desc in cursor.description]
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
+    return [dict(zip(columns, row)) for row in rows]
 
 
 # --- Protected endpoints ---
@@ -950,15 +968,17 @@ def put_survey_response(data: SurveyResponseData, current_user: dict = Depends(g
 
 
 @app.get('/api/survey/open-texts')
-def get_survey_open_texts():
-    if not _survey_is_closed():
+def get_survey_open_texts(year: int | None = None):
+    # Any past year's texts are public; the current year's only once the survey has closed
+    year = year or SURVEY_YEAR
+    if year > SURVEY_YEAR or (year == SURVEY_YEAR and not _survey_is_closed()):
         return []
     conn = get_connection()
     cursor = conn.cursor()
     try:
         cursor.execute(
             "SELECT open_text FROM survey_responses WHERE year = %s AND open_text IS NOT NULL AND open_text != ''",
-            (SURVEY_YEAR,),
+            (year,),
         )
         rows = cursor.fetchall()
     finally:
