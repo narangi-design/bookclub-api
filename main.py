@@ -29,7 +29,10 @@ POLL_RECENCY_BOOST = 90
 # Book of the Year survey — hardcoded for this year, see prepare_survey_candidates.py
 # for how survey_candidates gets populated before the survey opens.
 SURVEY_YEAR = 2026
-SURVEY_DEADLINE = datetime(2027, 1, 10, 23, 59, 59, tzinfo=timezone.utc)
+# The club lives on Moscow time: "до 10 января" means until the end of 10 Jan there
+# (a UTC 23:59 deadline showed up as 11 January on members' screens)
+MOSCOW_TZ = timezone(timedelta(hours=3), 'MSK')
+SURVEY_DEADLINE = datetime(2027, 1, 10, 23, 59, 59, tzinfo=MOSCOW_TZ)
 TIEBREAK_DURATION_DAYS = 2
 
 # TEMP for testing: lets whoever has shell access flip the survey to
