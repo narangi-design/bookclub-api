@@ -43,6 +43,13 @@ TIEBREAK_DEADLINE = datetime(2027, 1, 10, 23, 59, 59, tzinfo=MOSCOW_TZ)
 # SURVEY_DEADLINE itself. Remove this override before the real launch.
 SURVEY_FORCE_CLOSED_FLAG = '/tmp/survey_force_closed'
 
+def _survey_opened_at(cursor) -> datetime | None:
+    """When the bot's /survey_start opened this year's survey; None = not yet."""
+    cursor.execute('SELECT opened_at FROM survey_openings WHERE year = %s', (SURVEY_YEAR,))
+    row = cursor.fetchone()
+    return row[0] if row else None
+
+
 def _survey_is_closed() -> bool:
     if os.path.exists(SURVEY_FORCE_CLOSED_FLAG):
         return True
@@ -737,6 +744,25 @@ def bot_add_recommendation(data: BotAddRecommendationData):
         conn.close()
 
 
+@bot_router.post('/survey/open')
+def bot_open_survey():
+    """Opens this year's survey (idempotent: a second call keeps the first time)."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            'INSERT INTO survey_openings (year) VALUES (%s) ON CONFLICT (year) DO NOTHING RETURNING opened_at',
+            (SURVEY_YEAR,),
+        )
+        row = cursor.fetchone()
+        already_open = row is None
+        opened_at = _survey_opened_at(cursor) if already_open else row[0]
+        conn.commit()
+    finally:
+        conn.close()
+    return {'opened_at': opened_at.isoformat(), 'already_open': already_open}
+
+
 @bot_router.post('/survey/finalize')
 def bot_finalize_survey():
     # Deferred import: finalize_survey.py imports SURVEY_YEAR/TIEBREAK_DEADLINE
@@ -855,12 +881,15 @@ def get_survey_meta():
     try:
         cursor.execute('SELECT COUNT(*) FROM survey_candidates WHERE year = %s', (SURVEY_YEAR,))
         candidate_count = cursor.fetchone()[0]
+        opened_at = _survey_opened_at(cursor)
     finally:
         conn.close()
     return {
         'year': SURVEY_YEAR,
         'deadline': SURVEY_DEADLINE.isoformat(),
         'candidate_count': candidate_count,
+        # null until /survey_start — the site shows a "coming soon" stub instead of the survey
+        'opened_at': opened_at.isoformat() if opened_at else None,
         'is_closed': _survey_is_closed(),
     }
 
@@ -870,6 +899,9 @@ def get_survey_candidates():
     conn = get_connection()
     cursor = conn.cursor()
     try:
+        # the list itself stays private until the survey opens
+        if _survey_opened_at(cursor) is None:
+            return []
         cursor.execute(
             'SELECT b.* FROM survey_candidates sc JOIN books b ON b.id = sc.book_id WHERE sc.year = %s',
             (SURVEY_YEAR,),
@@ -930,6 +962,8 @@ def put_survey_response(data: SurveyResponseData, current_user: dict = Depends(g
     conn = get_connection()
     cursor = conn.cursor()
     try:
+        if _survey_opened_at(cursor) is None:
+            raise HTTPException(status_code=403, detail='Опрос ещё не открыт')
         member_id = require_member(cursor, current_user)
         cursor.execute('SELECT book_id FROM survey_candidates WHERE year = %s', (SURVEY_YEAR,))
         candidate_ids = {r[0] for r in cursor.fetchall()}
