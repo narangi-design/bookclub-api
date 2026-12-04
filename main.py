@@ -886,13 +886,14 @@ def get_survey_response(current_user: dict = Depends(get_current_user)):
     try:
         member_id = require_member(cursor, current_user)
         cursor.execute(
-            'SELECT id, books_read_count, open_text FROM survey_responses WHERE year = %s AND member_id = %s',
+            'SELECT id, books_read_count, open_text, updated_at FROM survey_responses WHERE year = %s AND member_id = %s',
             (SURVEY_YEAR, member_id),
         )
         row = cursor.fetchone()
         if not row:
-            return {'favorite_book_ids': [], 'least_favorite_book_ids': [], 'books_read_count': None, 'open_text': None}
-        response_id, books_read_count, open_text = row
+            return {'favorite_book_ids': [], 'least_favorite_book_ids': [], 'books_read_count': None, 'open_text': None,
+                    'updated_at': None}
+        response_id, books_read_count, open_text, updated_at = row
 
         cursor.execute('SELECT book_id, kind FROM survey_response_books WHERE response_id = %s', (response_id,))
         favorite_ids, least_favorite_ids = [], []
@@ -905,6 +906,8 @@ def get_survey_response(current_user: dict = Depends(get_current_user)):
         'least_favorite_book_ids': least_favorite_ids,
         'books_read_count': books_read_count,
         'open_text': open_text,
+        # when the member last saved it — the page says "you've already answered"
+        'updated_at': updated_at.isoformat(),
     }
 
 
