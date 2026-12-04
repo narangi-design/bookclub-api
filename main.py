@@ -29,11 +29,13 @@ POLL_RECENCY_BOOST = 90
 # Book of the Year survey — hardcoded for this year, see prepare_survey_candidates.py
 # for how survey_candidates gets populated before the survey opens.
 SURVEY_YEAR = 2026
-# The club lives on Moscow time: "до 10 января" means until the end of 10 Jan there
+# The club lives on Moscow time: "до 8 января" means until the end of 8 Jan there
 # (a UTC 23:59 deadline showed up as 11 January on members' screens)
 MOSCOW_TZ = timezone(timedelta(hours=3), 'MSK')
-SURVEY_DEADLINE = datetime(2027, 1, 10, 23, 59, 59, tzinfo=MOSCOW_TZ)
-TIEBREAK_DURATION_DAYS = 2
+SURVEY_DEADLINE = datetime(2027, 1, 8, 23, 59, 59, tzinfo=MOSCOW_TZ)
+# A fixed date rather than "N days after finalizing", so it can be announced
+# in advance; finalize_survey.py stamps it on the survey_tiebreaks row
+TIEBREAK_DEADLINE = datetime(2027, 1, 10, 23, 59, 59, tzinfo=MOSCOW_TZ)
 
 # TEMP for testing: lets whoever has shell access flip the survey to
 # "closed" on demand (`touch`/`rm` this path in the running container)
@@ -737,7 +739,7 @@ def bot_add_recommendation(data: BotAddRecommendationData):
 
 @bot_router.post('/survey/finalize')
 def bot_finalize_survey():
-    # Deferred import: finalize_survey.py imports SURVEY_YEAR/TIEBREAK_DURATION_DAYS
+    # Deferred import: finalize_survey.py imports SURVEY_YEAR/TIEBREAK_DEADLINE
     # from this module, so importing it back at module load time would be circular.
     from finalize_survey import run_finalize_survey
     conn = get_connection()

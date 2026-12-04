@@ -20,12 +20,11 @@ row exists) and there's no unresolved tiebreak, it's a no-op.
 Usage:
     python finalize_survey.py
 """
-from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
 
 from db import get_connection
-from main import SURVEY_YEAR, TIEBREAK_DURATION_DAYS
+from main import SURVEY_YEAR, TIEBREAK_DEADLINE
 from survey import tally_votes, find_leaders
 
 load_dotenv()
@@ -78,7 +77,7 @@ def run_finalize_survey(cursor) -> dict:
     total_voters = cursor.fetchone()[0]
     cursor.execute('INSERT INTO award_events (year, total_voters) VALUES (%s, %s)', (SURVEY_YEAR, total_voters))
 
-    tiebreak_deadline = datetime.now(timezone.utc) + timedelta(days=TIEBREAK_DURATION_DAYS)
+    tiebreak_deadline = TIEBREAK_DEADLINE
     tiebreak_opened = len(favorite_leaders) > 1
     if tiebreak_opened:
         cursor.execute(
