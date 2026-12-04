@@ -111,6 +111,15 @@ def verify_bot_secret(x_bot_secret: str | None = Header(default=None)):
 
 origins = os.getenv('ALLOWED_ORIGINS', 'http://localhost:5173').split(',')
 
+# The club's site is private: no search engine should index anything the api
+# serves either (covers, JSON) — robots.txt and the meta tag only cover the HTML
+@app.middleware('http')
+async def no_index(request: Request, call_next):
+    response = await call_next(request)
+    response.headers['X-Robots-Tag'] = 'noindex, nofollow'
+    return response
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
