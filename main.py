@@ -1,6 +1,7 @@
 from fastapi import FastAPI, APIRouter, Depends, HTTPException, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from dotenv import load_dotenv
 import hmac
@@ -19,6 +20,7 @@ from db import get_connection, get_data
 from auth import hash_password, create_access_token, get_current_user, verify_telegram_auth, is_chat_member
 from matching import find_match, fuzzy_find, dedup_book_ids, search_books, TITLE_MATCH_THRESHOLD, AUTHOR_MATCH_THRESHOLD
 from cover_search import find_covers
+from club import club_state
 
 load_dotenv()
 
@@ -37,12 +39,6 @@ SURVEY_DEADLINE = datetime(2027, 1, 8, 23, 59, 59, tzinfo=MOSCOW_TZ)
 # in advance; finalize_survey.py stamps it on the survey_tiebreaks row
 TIEBREAK_DEADLINE = datetime(2027, 1, 10, 23, 59, 59, tzinfo=MOSCOW_TZ)
 
-# TEMP for testing: lets whoever has shell access flip the survey to
-# "closed" on demand (`touch`/`rm` this path in the running container)
-# without waiting for SURVEY_DEADLINE or rebuilding. Doesn't touch
-# SURVEY_DEADLINE itself. Remove this override before the real launch.
-SURVEY_FORCE_CLOSED_FLAG = '/tmp/survey_force_closed'
-
 def _survey_opened_at(cursor) -> datetime | None:
     """When the bot's /survey_start opened this year's survey; None = not yet."""
     cursor.execute('SELECT opened_at FROM survey_openings WHERE year = %s', (SURVEY_YEAR,))
@@ -51,24 +47,31 @@ def _survey_opened_at(cursor) -> datetime | None:
 
 
 def _survey_is_closed() -> bool:
-    if os.path.exists(SURVEY_FORCE_CLOSED_FLAG):
-        return True
     return datetime.now(timezone.utc) > SURVEY_DEADLINE
 
 
 app = FastAPI()
 
 
+def member_id_by_username(cursor, telegram_username: str) -> int | None:
+    """The one username lookup for both the bot and the site's logins:
+    Telegram usernames are case-insensitive (@Alyona and @alyona are the
+    same account), so the match is too."""
+    cursor.execute('SELECT id FROM members WHERE lower(telegram_username) = lower(%s)', (telegram_username,))
+    row = cursor.fetchone()
+    return row[0] if row else None
+
+
 def resolve_member_id(cursor, telegram_id: int, telegram_username: str | None) -> int | None:
     """Look up member by telegram_id, fall back to telegram_username, backfill id if found via username."""
     cursor.execute('SELECT id FROM members WHERE telegram_id = %s', (telegram_id,))
     row = cursor.fetchone()
-    if not row and telegram_username:
-        cursor.execute('SELECT id FROM members WHERE telegram_username = %s', (telegram_username,))
-        row = cursor.fetchone()
-        if row:
-            cursor.execute('UPDATE members SET telegram_id = %s WHERE id = %s', (telegram_id, row[0]))
-    return row[0] if row else None
+    if row:
+        return row[0]
+    member_id = member_id_by_username(cursor, telegram_username) if telegram_username else None
+    if member_id is not None:
+        cursor.execute('UPDATE members SET telegram_id = %s WHERE id = %s', (telegram_id, member_id))
+    return member_id
 
 
 def find_or_create_member(cursor, telegram_id: int, telegram_username: str | None, telegram_fullname: str | None = None) -> int:
@@ -94,13 +97,7 @@ def resolve_current_member_id(cursor, current_user: dict) -> int | None:
     """
     if current_user['auth_method'] == 'telegram':
         return current_user['user_id']
-
-    cursor.execute(
-        'SELECT id FROM members WHERE lower(telegram_username) = lower(%s)',
-        (current_user['name'],),
-    )
-    row = cursor.fetchone()
-    return row[0] if row else None
+    return member_id_by_username(cursor, current_user['name'])
 
 
 def verify_bot_secret(x_bot_secret: str | None = Header(default=None)):
@@ -161,7 +158,8 @@ def get_poll_candidates(n: int = 12):
                 b.added_at,
                 a.name                                AS author_name,
                 COALESCE(m.telegram_username, m.telegram_fullname) AS member_display_name,
-                COUNT(pv.id)                          AS appearances_count,
+                -- sessions, not rounds: a runoff is the same vote (same rule as poll_appearances)
+                COUNT(DISTINCT p.id) FILTER (WHERE p.parent_poll_id IS NULL) AS appearances_count,
                 MAX(p.date)                           AS last_poll_date
             FROM books b
             LEFT JOIN authors a     ON a.id = b.author_id
@@ -475,9 +473,12 @@ def bot_get_recently_read(n: int = 5):
     return [{'id': r[0], 'title': r[1], 'author_name': r[2]} for r in rows]
 
 
+class DiscussionUrlData(BaseModel):
+    discussion_url: str
+
 @bot_router.put('/books/{book_id}/discussion_url')
-def bot_save_discussion_url(book_id: int, data: dict):
-    discussion_url = data.get('discussion_url', '').strip()
+def bot_save_discussion_url(book_id: int, data: DiscussionUrlData):
+    discussion_url = data.discussion_url.strip()
     if not discussion_url:
         raise HTTPException(status_code=400, detail='discussion_url is required')
     conn = get_connection()
@@ -622,12 +623,9 @@ def _upload_to_storage(book_id: int, image_bytes: bytes) -> str:
     return f'{public_base_url}/covers/{filename}'
 
 
-@bot_router.put('/books/{book_id}/cover')
-async def bot_save_cover_bytes(book_id: int, request: Request):
-    image_bytes = await request.body()
-    if not image_bytes:
-        raise HTTPException(status_code=400, detail='image body is required')
-
+def _save_cover(book_id: int, image_bytes: bytes) -> dict:
+    """Stores the image as the book's cover and points books.cover_url at it.
+    Blocking (Pillow + psycopg2) — async callers run it in the threadpool."""
     try:
         stored_url = _upload_to_storage(book_id, image_bytes)
     except Exception:
@@ -651,40 +649,30 @@ async def bot_save_cover_bytes(book_id: int, request: Request):
         conn.close()
 
 
+@bot_router.put('/books/{book_id}/cover')
+async def bot_save_cover_bytes(book_id: int, request: Request):
+    image_bytes = await request.body()
+    if not image_bytes:
+        raise HTTPException(status_code=400, detail='image body is required')
+    # off the event loop: resizing a big photo would otherwise stall every other request
+    return await run_in_threadpool(_save_cover, book_id, image_bytes)
+
+
+class CoverUrlData(BaseModel):
+    cover_url: str
+
 @bot_router.put('/books/{book_id}/cover_url')
-def bot_save_cover_url(book_id: int, data: dict):
-    source_url = data.get('cover_url', '').strip()
+def bot_save_cover_url(book_id: int, data: CoverUrlData):
+    source_url = data.cover_url.strip()
     if not source_url:
         raise HTTPException(status_code=400, detail='cover_url is required')
 
     try:
         r = httpx.get(source_url, timeout=15, follow_redirects=True)
         r.raise_for_status()
-        image_bytes = r.content
     except Exception:
         raise HTTPException(status_code=502, detail='Не удалось скачать обложку')
-
-    try:
-        stored_url = _upload_to_storage(book_id, image_bytes)
-    except Exception:
-        raise HTTPException(status_code=502, detail='Не удалось загрузить обложку в хранилище')
-
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
-        cursor.execute('UPDATE books SET cover_url = %s WHERE id = %s RETURNING title', (stored_url, book_id))
-        row = cursor.fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail='Book not found')
-        conn.commit()
-        return {'ok': True, 'title': row[0]}
-    except HTTPException:
-        raise
-    except Exception:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail='Не удалось сохранить обложку')
-    finally:
-        conn.close()
+    return _save_cover(book_id, r.content)
 
 
 @bot_router.delete('/books/{book_id}')
@@ -791,6 +779,36 @@ def bot_finalize_survey():
 
 
 app.include_router(bot_router)
+
+
+@app.get('/api/club-status')
+def get_club_status():
+    """The current book (most recently elected) and what the club is doing
+    now — see club.py. The one source for the bot and the dashboard."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            SELECT b.id, b.title, b.author_id, a.name, b.elected_at, b.elected_poll_id
+            FROM books b
+            LEFT JOIN authors a ON a.id = b.author_id
+            WHERE b.status = 'read' AND b.elected_at IS NOT NULL
+            ORDER BY b.elected_at DESC, b.elected_poll_id DESC NULLS LAST, b.id DESC
+            LIMIT 1
+        """)
+        row = cursor.fetchone()
+        cursor.execute('SELECT id, date, winner_book_id FROM polls')
+        polls = [{'id': r[0], 'date': r[1], 'winner_book_id': r[2]} for r in cursor.fetchall()]
+    finally:
+        conn.close()
+
+    current = None
+    if row:
+        current = {
+            'id': row[0], 'title': row[1], 'author_id': row[2], 'author_name': row[3],
+            'elected_at': row[4].isoformat(), 'elected_poll_id': row[5],
+        }
+    return {'current_book': current, 'state': club_state(current, polls, date.today())}
 
 
 @app.get('/api/authors')
