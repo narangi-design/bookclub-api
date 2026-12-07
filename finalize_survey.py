@@ -14,7 +14,8 @@ way without duplicating it.
 NOT a blind delete+reinsert on every run — see the early-exit checks below.
 A naive rerun would wipe out round2_votes/is_winner already written by
 close_tiebreak.py and crash on survey_tiebreaks' unique (year)
-constraint. Safe to re-run: if the year is already closed (an award_events
+constraint. Refuses to run before SURVEY_DEADLINE (status 'still_open').
+Safe to re-run: if the year is already closed (an award_events
 row exists) and there's no unresolved tiebreak, it's a no-op.
 
 Usage:
@@ -24,7 +25,7 @@ Usage:
 from dotenv import load_dotenv
 
 from db import get_connection
-from main import SURVEY_YEAR, TIEBREAK_DEADLINE
+from main import SURVEY_YEAR, SURVEY_DEADLINE, TIEBREAK_DEADLINE, _survey_is_closed
 from survey import tally_votes, find_leaders
 
 load_dotenv()
@@ -44,6 +45,10 @@ def run_finalize_survey(cursor) -> dict:
         return {'status': 'pending_tiebreak'}
     if already_closed:
         return {'status': 'already_closed'}
+    # Answers are still coming in — counting now would freeze the year on a
+    # partial tally (a later run is a no-op once award_events exists)
+    if not _survey_is_closed():
+        return {'status': 'still_open', 'deadline': SURVEY_DEADLINE.isoformat()}
 
     cursor.execute(
         '''
@@ -115,6 +120,8 @@ def main():
     if result['status'] == 'pending_tiebreak':
         print(f"Год {SURVEY_YEAR} уже закрыт, но второй тур за «Книгу года» ещё идёт. "
               f"Дождись его дедлайна, запусти close_tiebreak.py — пересчитывать здесь нечего.")
+    elif result['status'] == 'still_open':
+        print(f"Приём ответов за {SURVEY_YEAR} год ещё идёт (до {result['deadline']}) — считать рано.")
     elif result['status'] == 'already_closed':
         print(f'Год {SURVEY_YEAR} уже посчитан, пересчитывать нечего.')
     else:
