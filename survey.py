@@ -1,7 +1,24 @@
-"""Pure helper functions for the Book of the Year survey — vote tallying,
+"""The Book of the Year survey's settings and pure helpers — vote tallying,
 tie detection, and the "which year was this book actually discussed in"
 heuristic used to build the yearly candidate list. Kept dependency-free so
-it can be unit tested the same way matching.py is."""
+it can be unit tested the same way matching.py is; main.py and the survey
+scripts all take the year and deadlines from here."""
+from datetime import datetime, timedelta, timezone
+
+# Hardcoded for this year, see prepare_survey_candidates.py for how
+# survey_candidates gets populated before the survey opens.
+SURVEY_YEAR = 2026
+# The club lives on Moscow time: "до 8 января" means until the end of 8 Jan there
+# (a UTC 23:59 deadline showed up as 11 January on members' screens)
+MOSCOW_TZ = timezone(timedelta(hours=3), 'MSK')
+SURVEY_DEADLINE = datetime(2027, 1, 8, 23, 59, 59, tzinfo=MOSCOW_TZ)
+# A fixed date rather than "N days after finalizing", so it can be announced
+# in advance; finalize_survey.py stamps it on the survey_tiebreaks row
+TIEBREAK_DEADLINE = datetime(2027, 1, 10, 23, 59, 59, tzinfo=MOSCOW_TZ)
+
+
+def survey_is_closed() -> bool:
+    return datetime.now(timezone.utc) > SURVEY_DEADLINE
 
 
 def tally_votes(rows: list[tuple[int, str]]) -> dict[int, dict[str, int]]:

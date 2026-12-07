@@ -11,7 +11,7 @@ separately) — and adjust survey_candidates by hand (INSERT/DELETE) before the
 survey opens if the heuristic got something wrong.
 
 Usage:
-    python prepare_survey_candidates.py [year]   # default: main.SURVEY_YEAR
+    python prepare_survey_candidates.py [year]   # default: survey.SURVEY_YEAR
 
 Reads DATABASE_URL from the environment, same as main.py. Safe to re-run for
 the same year before the survey opens (upserts, doesn't duplicate) — but note
@@ -23,9 +23,8 @@ import sys
 
 from dotenv import load_dotenv
 
-from db import get_connection
-from main import SURVEY_YEAR
-from survey import compute_discussion_years
+from db import db
+from survey import SURVEY_YEAR, compute_discussion_years
 
 load_dotenv()
 
@@ -33,11 +32,9 @@ load_dotenv()
 def main():
     year = int(sys.argv[1]) if len(sys.argv) > 1 else SURVEY_YEAR
 
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db() as cursor:
         cursor.execute("SELECT id, elected_at FROM books WHERE status = 'read' AND elected_at IS NOT NULL")
-        books = [{'id': r[0], 'elected_at': r[1]} for r in cursor.fetchall()]
+        books = cursor.fetchall()
         books_by_id = {b['id']: b for b in books}
         discussion_years = compute_discussion_years(books)
 
@@ -61,14 +58,8 @@ def main():
                 'INSERT INTO survey_candidates (year, book_id) VALUES (%s, %s) ON CONFLICT DO NOTHING',
                 (year, book_id),
             )
-        conn.commit()
-        print(f'\nЗаписано в survey_candidates за {year} год. Поправь вручную через SQL при необходимости, '
-              f'затем можно открывать премию.')
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    print(f'\nЗаписано в survey_candidates за {year} год. Поправь вручную через SQL при необходимости, '
+          f'затем можно открывать премию.')
 
 
 if __name__ == '__main__':

@@ -10,17 +10,19 @@ import mimetypes
 import os
 import math
 import random
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 
 import httpx
 from io import BytesIO
 from PIL import Image
 
-from db import get_connection, get_data
+from db import db, get_data
 from auth import hash_password, create_access_token, get_current_user, verify_telegram_auth, is_chat_member
-from matching import find_match, fuzzy_find, dedup_book_ids, search_books, TITLE_MATCH_THRESHOLD, AUTHOR_MATCH_THRESHOLD
-from cover_search import find_covers
+from matching import find_match, dedup_book_ids, search_books, TITLE_MATCH_THRESHOLD, AUTHOR_MATCH_THRESHOLD
+from cover_search import find_covers, cover_url_from_ref
 from club import club_state
+from survey import SURVEY_YEAR, SURVEY_DEADLINE, survey_is_closed
+from finalize_survey import run_finalize_survey
 
 load_dotenv()
 
@@ -28,26 +30,12 @@ load_dotenv()
 # still get a meaningful weight (otherwise days_since_poll = 0 collapses their chance)
 POLL_RECENCY_BOOST = 90
 
-# Book of the Year survey — hardcoded for this year, see prepare_survey_candidates.py
-# for how survey_candidates gets populated before the survey opens.
-SURVEY_YEAR = 2026
-# The club lives on Moscow time: "до 8 января" means until the end of 8 Jan there
-# (a UTC 23:59 deadline showed up as 11 January on members' screens)
-MOSCOW_TZ = timezone(timedelta(hours=3), 'MSK')
-SURVEY_DEADLINE = datetime(2027, 1, 8, 23, 59, 59, tzinfo=MOSCOW_TZ)
-# A fixed date rather than "N days after finalizing", so it can be announced
-# in advance; finalize_survey.py stamps it on the survey_tiebreaks row
-TIEBREAK_DEADLINE = datetime(2027, 1, 10, 23, 59, 59, tzinfo=MOSCOW_TZ)
 
 def _survey_opened_at(cursor) -> datetime | None:
     """When the bot's /survey_start opened this year's survey; None = not yet."""
     cursor.execute('SELECT opened_at FROM survey_openings WHERE year = %s', (SURVEY_YEAR,))
     row = cursor.fetchone()
-    return row[0] if row else None
-
-
-def _survey_is_closed() -> bool:
-    return datetime.now(timezone.utc) > SURVEY_DEADLINE
+    return row['opened_at'] if row else None
 
 
 app = FastAPI()
@@ -59,7 +47,7 @@ def member_id_by_username(cursor, telegram_username: str) -> int | None:
     same account), so the match is too."""
     cursor.execute('SELECT id FROM members WHERE lower(telegram_username) = lower(%s)', (telegram_username,))
     row = cursor.fetchone()
-    return row[0] if row else None
+    return row['id'] if row else None
 
 
 def resolve_member_id(cursor, telegram_id: int, telegram_username: str | None) -> int | None:
@@ -67,7 +55,7 @@ def resolve_member_id(cursor, telegram_id: int, telegram_username: str | None) -
     cursor.execute('SELECT id FROM members WHERE telegram_id = %s', (telegram_id,))
     row = cursor.fetchone()
     if row:
-        return row[0]
+        return row['id']
     member_id = member_id_by_username(cursor, telegram_username) if telegram_username else None
     if member_id is not None:
         cursor.execute('UPDATE members SET telegram_id = %s WHERE id = %s', (telegram_id, member_id))
@@ -81,7 +69,7 @@ def find_or_create_member(cursor, telegram_id: int, telegram_username: str | Non
             'INSERT INTO members (telegram_id, telegram_username, telegram_fullname) VALUES (%s, %s, %s) RETURNING id',
             (telegram_id, telegram_username, telegram_fullname),
         )
-        member_id = cursor.fetchone()[0]
+        member_id = cursor.fetchone()['id']
     return member_id
 
 
@@ -104,6 +92,12 @@ def verify_bot_secret(x_bot_secret: str | None = Header(default=None)):
     secret = os.getenv('BOT_SECRET', '')
     if not x_bot_secret or not hmac.compare_digest(x_bot_secret, secret):
         raise HTTPException(status_code=403, detail='Forbidden')
+
+
+def telegram_message_url(chat_id: int, message_id: int) -> str:
+    """t.me/c/<chat id without its -100 prefix>/<message id> — a link to a
+    message in the club's (private) supergroup."""
+    return f'https://t.me/c/{str(chat_id)[4:]}/{message_id}'
 
 
 origins = os.getenv('ALLOWED_ORIGINS', 'http://localhost:5173').split(',')
@@ -148,9 +142,7 @@ bot_router = APIRouter(prefix='/api/bot', dependencies=[Depends(verify_bot_secre
 
 @bot_router.get('/poll-candidates')
 def get_poll_candidates(n: int = 12):
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db() as cursor:
         cursor.execute('''
             SELECT
                 b.id,
@@ -166,13 +158,10 @@ def get_poll_candidates(n: int = 12):
             LEFT JOIN members m     ON m.id = b.added_by_member_id
             LEFT JOIN poll_votes pv ON pv.book_id = b.id
             LEFT JOIN polls p       ON p.id = pv.poll_id
-            WHERE b.status = \'to_read\'
+            WHERE b.status = 'to_read'
             GROUP BY b.id, a.name, m.telegram_username, m.telegram_fullname
         ''')
-        columns = [desc[0] for desc in cursor.description]
-        rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
-    finally:
-        conn.close()
+        rows = cursor.fetchall()
 
     today = date.today()
 
@@ -243,38 +232,32 @@ class BotAddBookData(BaseModel):
 
 @bot_router.post('/books')
 def bot_add_book(data: BotAddBookData):
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db('Не удалось добавить книгу') as cursor:
         # Step 1: check for duplicate title among active books
         cursor.execute("SELECT title FROM books WHERE status != 'removed'")
-        all_titles = [row[0] for row in cursor.fetchall()]
-        if all_titles:
-            title_match = find_match(data.title, all_titles)
-            if title_match:
-                return {'exists': True, 'existing_title': title_match}
+        title_match = find_match(data.title, [r['title'] for r in cursor.fetchall()])
+        if title_match:
+            return {'exists': True, 'existing_title': title_match}
 
         # Step 2: find or create author
         cursor.execute('SELECT id, name FROM authors')
-        all_authors = cursor.fetchall()
-        author_id = None
-        if all_authors:
-            matched_name = find_match(data.author_name, [a[1] for a in all_authors], threshold=AUTHOR_MATCH_THRESHOLD)
-            if matched_name:
-                author_id = next(a[0] for a in all_authors if a[1] == matched_name)
-        if author_id is None:
+        author_ids = {a['name']: a['id'] for a in cursor.fetchall()}
+        matched_name = find_match(data.author_name, list(author_ids), threshold=AUTHOR_MATCH_THRESHOLD)
+        if matched_name:
+            author_id = author_ids[matched_name]
+        else:
             cursor.execute('INSERT INTO authors (name) VALUES (%s) RETURNING id', (data.author_name,))
-            author_id = cursor.fetchone()[0]
+            author_id = cursor.fetchone()['id']
 
         # Step 3: find or create member
         member_id = find_or_create_member(cursor, data.telegram_id, data.telegram_username, data.telegram_fullname)
 
         # Step 4: restore removed book or insert new one
         cursor.execute("SELECT id, title FROM books WHERE status = 'removed'")
-        removed_titles = cursor.fetchall()
-        removed_match = find_match(data.title, [r[1] for r in removed_titles]) if removed_titles else None
+        removed = cursor.fetchall()
+        removed_match = find_match(data.title, [r['title'] for r in removed])
         if removed_match:
-            book_id = next(r[0] for r in removed_titles if r[1] == removed_match)
+            book_id = next(r['id'] for r in removed if r['title'] == removed_match)
             cursor.execute(
                 "UPDATE books SET status = 'to_read', added_by_member_id = %s, added_at = CURRENT_DATE, author_id = %s WHERE id = %s",
                 (member_id, author_id, book_id),
@@ -284,15 +267,9 @@ def bot_add_book(data: BotAddBookData):
                 "INSERT INTO books (title, author_id, added_by_member_id, added_at, status) VALUES (%s, %s, %s, CURRENT_DATE, 'to_read') RETURNING id",
                 (data.title, author_id, member_id),
             )
-            book_id = cursor.fetchone()[0]
+            book_id = cursor.fetchone()['id']
 
-        conn.commit()
         return {'ok': True, 'book_id': book_id}
-    except Exception:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail='Не удалось добавить книгу')
-    finally:
-        conn.close()
 
 
 class BotCreatePollData(BaseModel):
@@ -304,28 +281,18 @@ class BotCreatePollData(BaseModel):
 
 @bot_router.post('/polls')
 def bot_create_poll(data: BotCreatePollData):
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db('Не удалось создать опрос') as cursor:
         cursor.execute(
             'INSERT INTO polls (stage, date, telegram_poll_id, parent_poll_id) VALUES (%s, %s, %s, %s) RETURNING id',
             (data.stage, data.date, data.telegram_poll_id, data.parent_poll_id),
         )
-        poll_id = cursor.fetchone()[0]
-        unique_book_ids = dedup_book_ids(data.book_ids)
-        for i, book_id in enumerate(unique_book_ids):
+        poll_id = cursor.fetchone()['id']
+        for i, book_id in enumerate(dedup_book_ids(data.book_ids)):
             cursor.execute(
                 'INSERT INTO poll_book_options (poll_id, option_index, book_id) VALUES (%s, %s, %s)',
                 (poll_id, i, book_id),
             )
-        conn.commit()
         return {'ok': True, 'poll_id': poll_id}
-    except Exception:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail='Не удалось создать опрос')
-    finally:
-        conn.close()
-
 
 
 class PollOptionResult(BaseModel):
@@ -339,26 +306,20 @@ class BotSavePollResultsData(BaseModel):
 
 @bot_router.post('/polls/results')
 def bot_save_poll_results(data: BotSavePollResultsData):
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
-        cursor.execute('SELECT id FROM polls WHERE telegram_poll_id = %s', (data.telegram_poll_id,))
-        row = cursor.fetchone()
-        if not row:
+    with db('Не удалось сохранить результаты') as cursor:
+        cursor.execute('SELECT id, date, parent_poll_id FROM polls WHERE telegram_poll_id = %s', (data.telegram_poll_id,))
+        poll = cursor.fetchone()
+        if not poll:
             raise HTTPException(status_code=404, detail='Poll not found')
-        poll_id = row[0]
+        poll_id = poll['id']
 
         cursor.execute('UPDATE polls SET total_voters = %s WHERE id = %s', (data.total_voters, poll_id))
 
-        cursor.execute('SELECT COUNT(*) FROM poll_votes WHERE poll_id = %s', (poll_id,))
-        already_saved = cursor.fetchone()[0] > 0
-
-        if not already_saved:
-            cursor.execute(
-                'SELECT option_index, book_id FROM poll_book_options WHERE poll_id = %s',
-                (poll_id,),
-            )
-            option_to_book = {r[0]: r[1] for r in cursor.fetchall()}
+        # Idempotent: votes are stored once, a repeat call just re-reads them
+        cursor.execute('SELECT 1 FROM poll_votes WHERE poll_id = %s LIMIT 1', (poll_id,))
+        if cursor.fetchone() is None:
+            cursor.execute('SELECT option_index, book_id FROM poll_book_options WHERE poll_id = %s', (poll_id,))
+            option_to_book = {r['option_index']: r['book_id'] for r in cursor.fetchall()}
             for opt in data.options:
                 book_id = option_to_book.get(opt.option_index)
                 if book_id is not None:
@@ -367,110 +328,98 @@ def bot_save_poll_results(data: BotSavePollResultsData):
                         (poll_id, book_id, opt.votes_count),
                     )
 
-        cursor.execute(
-            'SELECT pv.book_id, pv.votes_count, b.title, a.name, m.telegram_username '
-            'FROM poll_votes pv '
-            'JOIN books b ON b.id = pv.book_id '
-            'LEFT JOIN authors a ON a.id = b.author_id '
-            'LEFT JOIN members m ON m.id = b.added_by_member_id '
-            'WHERE pv.poll_id = %s',
-            (poll_id,),
-        )
+        cursor.execute('''
+            SELECT pv.book_id, pv.votes_count, b.title, a.name AS author_name, m.telegram_username
+            FROM poll_votes pv
+            JOIN books b ON b.id = pv.book_id
+            LEFT JOIN authors a ON a.id = b.author_id
+            LEFT JOIN members m ON m.id = b.added_by_member_id
+            WHERE pv.poll_id = %s
+        ''', (poll_id,))
         vote_rows = cursor.fetchall()
-        max_votes = max((r[1] for r in vote_rows), default=0)
-        top_books = [r for r in vote_rows if r[1] == max_votes]
-        is_tie = len(top_books) > 1
+        max_votes = max((r['votes_count'] for r in vote_rows), default=0)
+        top_books = [r for r in vote_rows if r['votes_count'] == max_votes]
 
         winner_info = None
         tied_books = None
 
-        if is_tie:
-            tied_books = [{'id': r[0], 'title': r[2], 'author_name': r[3], 'votes': r[1]} for r in top_books]
-        else:
-            winner_book_id = top_books[0][0] if top_books else None
-            if winner_book_id:
-                cursor.execute('SELECT date, parent_poll_id FROM polls WHERE id = %s', (poll_id,))
-                poll_date, parent_poll_id = cursor.fetchone()
-                cursor.execute('UPDATE polls SET winner_book_id = %s WHERE id = %s', (winner_book_id, poll_id))
-                if parent_poll_id:
-                    cursor.execute('UPDATE polls SET winner_book_id = %s WHERE id = %s', (winner_book_id, parent_poll_id))
-                cursor.execute(
-                    "UPDATE books SET status = 'read', elected_poll_id = %s, elected_at = %s WHERE id = %s",
-                    (poll_id, poll_date, winner_book_id),
-                )
-                cursor.execute("""
-                    SELECT b.added_at, b.cover_url, m.telegram_fullname,
-                           (SELECT COUNT(*)
-                            FROM poll_votes pv2
-                            JOIN polls p2 ON p2.id = pv2.poll_id
-                            WHERE pv2.book_id = b.id AND p2.parent_poll_id IS NULL) AS poll_appearances
-                    FROM books b
-                    LEFT JOIN members m ON m.id = b.added_by_member_id
-                    WHERE b.id = %s
-                """, (winner_book_id,))
-                extra = cursor.fetchone()
-                winner_info = {
-                    'book_id': winner_book_id,
-                    'book_title': top_books[0][2],
-                    'author_name': top_books[0][3],
-                    'member_username': top_books[0][4],
-                    'member_fullname': extra[2],
-                    'votes': max_votes,
-                    'added_at': extra[0].isoformat() if extra[0] else None,
-                    'cover_url': extra[1],
-                    'poll_appearances': extra[3],
-                }
+        if len(top_books) > 1:
+            tied_books = [
+                {'id': r['book_id'], 'title': r['title'], 'author_name': r['author_name'], 'votes': r['votes_count']}
+                for r in top_books
+            ]
+        elif top_books:
+            winner = top_books[0]
+            winner_book_id = winner['book_id']
+            cursor.execute('UPDATE polls SET winner_book_id = %s WHERE id = %s', (winner_book_id, poll_id))
+            if poll['parent_poll_id']:
+                cursor.execute('UPDATE polls SET winner_book_id = %s WHERE id = %s', (winner_book_id, poll['parent_poll_id']))
+            cursor.execute(
+                "UPDATE books SET status = 'read', elected_poll_id = %s, elected_at = %s WHERE id = %s",
+                (poll_id, poll['date'], winner_book_id),
+            )
+            cursor.execute("""
+                SELECT b.added_at, b.cover_url, m.telegram_fullname,
+                       (SELECT COUNT(*)
+                        FROM poll_votes pv2
+                        JOIN polls p2 ON p2.id = pv2.poll_id
+                        WHERE pv2.book_id = b.id AND p2.parent_poll_id IS NULL) AS poll_appearances
+                FROM books b
+                LEFT JOIN members m ON m.id = b.added_by_member_id
+                WHERE b.id = %s
+            """, (winner_book_id,))
+            extra = cursor.fetchone()
+            winner_info = {
+                'book_id': winner_book_id,
+                'book_title': winner['title'],
+                'author_name': winner['author_name'],
+                'member_username': winner['telegram_username'],
+                'member_fullname': extra['telegram_fullname'],
+                'votes': max_votes,
+                'added_at': extra['added_at'].isoformat() if extra['added_at'] else None,
+                'cover_url': extra['cover_url'],
+                'poll_appearances': extra['poll_appearances'],
+            }
 
-        conn.commit()
         return {'ok': True, 'poll_id': poll_id, 'winner': winner_info, 'tied_books': tied_books, 'total_voters': data.total_voters}
-    except HTTPException:
-        raise
-    except Exception:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail='Не удалось сохранить результаты')
-    finally:
-        conn.close()
+
+
+def _book_rows(where: str, params: tuple = (), order: str = 'b.title', limit: int | None = None) -> list[dict]:
+    """{id, title, author_name} for the bot's book pickers — the shape all
+    its lists of books share. `where`/`order` are literals from this file;
+    values go through `params`."""
+    with db() as cursor:
+        cursor.execute(f'''
+            SELECT b.id, b.title, a.name AS author_name
+            FROM books b
+            LEFT JOIN authors a ON a.id = b.author_id
+            WHERE {where}
+            ORDER BY {order}
+            LIMIT %s
+        ''', (*params, limit))
+        return cursor.fetchall()
 
 
 @bot_router.get('/members/{telegram_id}/books')
 def bot_get_member_books(telegram_id: int, telegram_username: str | None = None):
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db() as cursor:
         member_id = resolve_member_id(cursor, telegram_id, telegram_username)
-        if member_id is None:
-            return []
-        cursor.execute('''
-            SELECT b.id, b.title, a.name
-            FROM books b
-            LEFT JOIN authors a ON a.id = b.author_id
-            WHERE b.added_by_member_id = %s AND b.status = \'to_read\'
-            ORDER BY b.added_at DESC
-        ''', (member_id,))
-        rows = cursor.fetchall()
-        conn.commit()
-    finally:
-        conn.close()
-    return [{'id': r[0], 'title': r[1], 'author_name': r[2]} for r in rows]
+    if member_id is None:
+        return []
+    return _book_rows("b.added_by_member_id = %s AND b.status = 'to_read'", (member_id,), order='b.added_at DESC')
 
 
 @bot_router.get('/books/recently-read')
 def bot_get_recently_read(n: int = 5):
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
-        cursor.execute("""
-            SELECT b.id, b.title, a.name
-            FROM books b
-            LEFT JOIN authors a ON a.id = b.author_id
-            WHERE b.status = 'read' AND (b.discussion_url IS NULL OR b.discussion_url = '')
-            ORDER BY b.elected_at DESC NULLS LAST
-            LIMIT %s
-        """, (n,))
-        rows = cursor.fetchall()
-    finally:
-        conn.close()
-    return [{'id': r[0], 'title': r[1], 'author_name': r[2]} for r in rows]
+    return _book_rows(
+        "b.status = 'read' AND (b.discussion_url IS NULL OR b.discussion_url = '')",
+        order='b.elected_at DESC NULLS LAST', limit=n,
+    )
+
+
+@bot_router.get('/books/without-cover')
+def bot_get_books_without_cover():
+    return _book_rows("b.status != 'removed' AND (b.cover_url IS NULL OR b.cover_url = '')")
 
 
 class DiscussionUrlData(BaseModel):
@@ -481,95 +430,43 @@ def bot_save_discussion_url(book_id: int, data: DiscussionUrlData):
     discussion_url = data.discussion_url.strip()
     if not discussion_url:
         raise HTTPException(status_code=400, detail='discussion_url is required')
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db('Не удалось сохранить ссылку') as cursor:
         cursor.execute('UPDATE books SET discussion_url = %s WHERE id = %s RETURNING id', (discussion_url, book_id))
         if cursor.fetchone() is None:
             raise HTTPException(status_code=404, detail='Book not found')
-        conn.commit()
         return {'ok': True}
-    except HTTPException:
-        raise
-    except Exception:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail='Не удалось сохранить ссылку')
-    finally:
-        conn.close()
-
-
-@bot_router.get('/books/without-cover')
-def bot_get_books_without_cover():
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
-        cursor.execute("""
-            SELECT b.id, b.title, a.name
-            FROM books b
-            LEFT JOIN authors a ON a.id = b.author_id
-            WHERE b.status != 'removed' AND (b.cover_url IS NULL OR b.cover_url = '')
-            ORDER BY b.title
-        """)
-        rows = cursor.fetchall()
-    finally:
-        conn.close()
-    return [{'id': r[0], 'title': r[1], 'author_name': r[2]} for r in rows]
 
 
 @bot_router.get('/books/search')
 def bot_search_books(q: str):
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
-        cursor.execute(
-            "SELECT b.id, b.title, a.name FROM books b LEFT JOIN authors a ON a.id = b.author_id WHERE b.status = 'to_read'"
-        )
-        rows = cursor.fetchall()
-    finally:
-        conn.close()
-
-    titles = [r[1] for r in rows]
-    matched_title = find_match(q, titles)
-    if not matched_title:
-        return []
-
-    # Return all rows whose title fuzzy-matches the query
+    """/remove — books in the queue whose whole title matches the query."""
     from rapidfuzz import fuzz
-    results = []
-    for book_id, title, author in rows:
-        if fuzz.token_sort_ratio(q.lower(), title.lower()) >= TITLE_MATCH_THRESHOLD:
-            results.append({'id': book_id, 'title': title, 'author_name': author})
-    return results
+    query = q.lower()
+    return [
+        b for b in _book_rows("b.status = 'to_read'", order='b.id')
+        if fuzz.token_sort_ratio(query, b['title'].lower()) >= TITLE_MATCH_THRESHOLD
+    ]
 
 
 @bot_router.get('/books/lookup')
 def bot_lookup_books(q: str):
     """/search — every status, with enough detail for a self-contained answer.
     Unlike /books/search above (strict title match for /remove)."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db() as cursor:
         cursor.execute("""
-            SELECT b.id, b.title, a.name, b.status, b.added_at, b.elected_at, b.discussion_url,
-                   m.telegram_fullname, m.telegram_username
+            SELECT b.id, b.title, a.name AS author_name, b.status, b.added_at, b.elected_at,
+                   NULLIF(b.discussion_url, '') AS discussion_url,
+                   m.telegram_fullname AS added_by_fullname, m.telegram_username AS added_by_username
             FROM books b
             LEFT JOIN authors a ON a.id = b.author_id
             LEFT JOIN members m ON m.id = b.added_by_member_id
         """)
-        rows = cursor.fetchall()
-    finally:
-        conn.close()
-
-    books = [
-        {
-            'id': r[0], 'title': r[1], 'author_name': r[2], 'status': r[3],
-            'added_at': r[4].isoformat() if r[4] else None,
-            'elected_at': r[5].isoformat() if r[5] else None,
-            'discussion_url': r[6] or None,
-            'added_by_fullname': r[7], 'added_by_username': r[8],
-        }
-        for r in rows
-    ]
+        books = [
+            {**r,
+             'added_at': r['added_at'].isoformat() if r['added_at'] else None,
+             'elected_at': r['elected_at'].isoformat() if r['elected_at'] else None}
+            for r in cursor.fetchall()
+        ]
     status_order = {'to_read': 0, 'read': 1, 'removed': 2}
     found = search_books(q, books)
     found.sort(key=lambda b: (status_order.get(b['status'], 3), b['title'].lower()))
@@ -578,17 +475,12 @@ def bot_lookup_books(q: str):
 
 @bot_router.get('/books/{book_id}/covers')
 def bot_get_book_covers(book_id: int):
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db() as cursor:
         cursor.execute('SELECT b.title, a.name FROM books b LEFT JOIN authors a ON b.author_id = a.id WHERE b.id = %s', (book_id,))
         row = cursor.fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail='Book not found')
-        title, author = row
-        return find_covers(title, author)
-    finally:
-        conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail='Book not found')
+    return find_covers(row['title'], row['name'])
 
 
 # Caps for the two cover orientations — portrait/square covers (the vast
@@ -631,22 +523,12 @@ def _save_cover(book_id: int, image_bytes: bytes) -> dict:
     except Exception:
         raise HTTPException(status_code=502, detail='Не удалось загрузить обложку в хранилище')
 
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db('Не удалось сохранить обложку') as cursor:
         cursor.execute('UPDATE books SET cover_url = %s WHERE id = %s RETURNING title', (stored_url, book_id))
         row = cursor.fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail='Book not found')
-        conn.commit()
-        return {'ok': True, 'title': row[0]}
-    except HTTPException:
-        raise
-    except Exception:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail='Не удалось сохранить обложку')
-    finally:
-        conn.close()
+        return {'ok': True, 'title': row['title']}
 
 
 @bot_router.put('/books/{book_id}/cover')
@@ -658,15 +540,17 @@ async def bot_save_cover_bytes(book_id: int, request: Request):
     return await run_in_threadpool(_save_cover, book_id, image_bytes)
 
 
-class CoverUrlData(BaseModel):
-    cover_url: str
+class CoverRefData(BaseModel):
+    source: str  # cover_search.COVER_GOOGLE | COVER_LITRES — as /books/{id}/covers returned it
+    ref_id: str
 
-@bot_router.put('/books/{book_id}/cover_url')
-def bot_save_cover_url(book_id: int, data: CoverUrlData):
-    source_url = data.cover_url.strip()
+@bot_router.put('/books/{book_id}/cover_ref')
+def bot_save_cover_ref(book_id: int, data: CoverRefData):
+    """A cover the bot's picker chose from /books/{id}/covers: the api builds
+    the image URL from (source, ref_id) itself, fetches and stores it."""
+    source_url = cover_url_from_ref(data.source, data.ref_id)
     if not source_url:
-        raise HTTPException(status_code=400, detail='cover_url is required')
-
+        raise HTTPException(status_code=400, detail='unknown cover source')
     try:
         r = httpx.get(source_url, timeout=15, follow_redirects=True)
         r.raise_for_status()
@@ -677,21 +561,12 @@ def bot_save_cover_url(book_id: int, data: CoverUrlData):
 
 @bot_router.delete('/books/{book_id}')
 def bot_remove_book(book_id: int):
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db('Не удалось удалить книгу') as cursor:
         cursor.execute(
             "UPDATE books SET status = 'removed' WHERE id = %s AND status = 'to_read' RETURNING id",
             (book_id,),
         )
-        found = cursor.fetchone() is not None
-        conn.commit()
-        return {'found': found}
-    except Exception:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail='Не удалось удалить книгу')
-    finally:
-        conn.close()
+        return {'found': cursor.fetchone() is not None}
 
 
 class TelegramUserData(BaseModel):
@@ -712,9 +587,7 @@ class BotAddRecommendationData(BaseModel):
 
 @bot_router.post('/recommendations')
 def bot_add_recommendation(data: BotAddRecommendationData):
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db('Не удалось сохранить рекомендацию') as cursor:
         author_id = find_or_create_member(
             cursor, data.author.telegram_id, data.author.telegram_username, data.author.telegram_fullname
         )
@@ -731,51 +604,27 @@ def bot_add_recommendation(data: BotAddRecommendationData):
             data.chat_id, data.message_id, author_id, saved_by_id,
             data.text, json.dumps(data.entities), data.message_date,
         ))
-        created = cursor.fetchone() is not None
-        conn.commit()
-        return {'created': created}
-    except Exception:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail='Не удалось сохранить рекомендацию')
-    finally:
-        conn.close()
+        return {'created': cursor.fetchone() is not None}
 
 
 @bot_router.post('/survey/open')
 def bot_open_survey():
     """Opens this year's survey (idempotent: a second call keeps the first time)."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db() as cursor:
         cursor.execute(
             'INSERT INTO survey_openings (year) VALUES (%s) ON CONFLICT (year) DO NOTHING RETURNING opened_at',
             (SURVEY_YEAR,),
         )
         row = cursor.fetchone()
         already_open = row is None
-        opened_at = _survey_opened_at(cursor) if already_open else row[0]
-        conn.commit()
-    finally:
-        conn.close()
+        opened_at = _survey_opened_at(cursor) if already_open else row['opened_at']
     return {'opened_at': opened_at.isoformat(), 'already_open': already_open}
 
 
 @bot_router.post('/survey/finalize')
 def bot_finalize_survey():
-    # Deferred import: finalize_survey.py imports SURVEY_YEAR/TIEBREAK_DEADLINE
-    # from this module, so importing it back at module load time would be circular.
-    from finalize_survey import run_finalize_survey
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
-        result = run_finalize_survey(cursor)
-        conn.commit()
-        return result
-    except Exception:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail='Не удалось подвести итоги опроса')
-    finally:
-        conn.close()
+    with db('Не удалось подвести итоги опроса') as cursor:
+        return run_finalize_survey(cursor)
 
 
 app.include_router(bot_router)
@@ -785,29 +634,21 @@ app.include_router(bot_router)
 def get_club_status():
     """The current book (most recently elected) and what the club is doing
     now — see club.py. The one source for the bot and the dashboard."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db() as cursor:
         cursor.execute("""
-            SELECT b.id, b.title, b.author_id, a.name, b.elected_at, b.elected_poll_id
+            SELECT b.id, b.title, b.author_id, a.name AS author_name, b.elected_at, b.elected_poll_id
             FROM books b
             LEFT JOIN authors a ON a.id = b.author_id
             WHERE b.status = 'read' AND b.elected_at IS NOT NULL
             ORDER BY b.elected_at DESC, b.elected_poll_id DESC NULLS LAST, b.id DESC
             LIMIT 1
         """)
-        row = cursor.fetchone()
+        current = cursor.fetchone()
         cursor.execute('SELECT id, date, winner_book_id FROM polls')
-        polls = [{'id': r[0], 'date': r[1], 'winner_book_id': r[2]} for r in cursor.fetchall()]
-    finally:
-        conn.close()
+        polls = cursor.fetchall()
 
-    current = None
-    if row:
-        current = {
-            'id': row[0], 'title': row[1], 'author_id': row[2], 'author_name': row[3],
-            'elected_at': row[4].isoformat(), 'elected_poll_id': row[5],
-        }
+    if current:
+        current = {**current, 'elected_at': current['elected_at'].isoformat()}
     return {'current_book': current, 'state': club_state(current, polls, date.today())}
 
 
@@ -833,9 +674,7 @@ def get_award_events():
     # avg_books_read: mean of the survey's "сколько книг прочитали" answers for
     # that year, null where the year has no stored answers (2023). award_events
     # rows exist only for finalized years, so this never leaks an open survey.
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db() as cursor:
         cursor.execute('''
             SELECT e.year, e.total_voters,
                    (SELECT round(avg(r.books_read_count), 1)::float
@@ -844,11 +683,7 @@ def get_award_events():
             FROM award_events e
             ORDER BY e.year
         ''')
-        columns = [desc[0] for desc in cursor.description]
-        rows = cursor.fetchall()
-    finally:
-        conn.close()
-    return [dict(zip(columns, row)) for row in rows]
+        return cursor.fetchall()
 
 
 # --- Protected endpoints ---
@@ -860,9 +695,7 @@ def get_members(current_user: dict = Depends(get_current_user)):
 
 @app.get('/api/recommendations')
 def get_recommendations(current_user: dict = Depends(get_current_user)):
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db() as cursor:
         cursor.execute('''
             SELECT id, chat_id, message_id, author_member_id, saved_by_member_id,
                    text, entities, message_date, created_at
@@ -870,19 +703,16 @@ def get_recommendations(current_user: dict = Depends(get_current_user)):
             ORDER BY message_date DESC
         ''')
         rows = cursor.fetchall()
-    finally:
-        conn.close()
     return [
         {
-            'id': r[0],
-            # Same t.me/c/<chat id without -100>/<msg id> shape as the bot's /discussion links
-            'message_url': f'https://t.me/c/{str(r[1])[4:]}/{r[2]}',
-            'author_member_id': r[3],
-            'saved_by_member_id': r[4],
-            'text': r[5],
-            'entities': r[6],
-            'message_date': r[7].isoformat(),
-            'created_at': r[8].isoformat(),
+            'id': r['id'],
+            'message_url': telegram_message_url(r['chat_id'], r['message_id']),
+            'author_member_id': r['author_member_id'],
+            'saved_by_member_id': r['saved_by_member_id'],
+            'text': r['text'],
+            'entities': r['entities'],
+            'message_date': r['message_date'].isoformat(),
+            'created_at': r['created_at'].isoformat(),
         }
         for r in rows
     ]
@@ -903,72 +733,54 @@ def require_member(cursor, current_user: dict) -> int:
 
 @app.get('/api/survey/meta')
 def get_survey_meta():
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
-        cursor.execute('SELECT COUNT(*) FROM survey_candidates WHERE year = %s', (SURVEY_YEAR,))
-        candidate_count = cursor.fetchone()[0]
+    with db() as cursor:
+        cursor.execute('SELECT COUNT(*) AS n FROM survey_candidates WHERE year = %s', (SURVEY_YEAR,))
+        candidate_count = cursor.fetchone()['n']
         opened_at = _survey_opened_at(cursor)
-    finally:
-        conn.close()
     return {
         'year': SURVEY_YEAR,
         'deadline': SURVEY_DEADLINE.isoformat(),
         'candidate_count': candidate_count,
         # null until /survey_start — the site shows a "coming soon" stub instead of the survey
         'opened_at': opened_at.isoformat() if opened_at else None,
-        'is_closed': _survey_is_closed(),
+        'is_closed': survey_is_closed(),
     }
 
 
 @app.get('/api/survey/candidates')
 def get_survey_candidates():
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db() as cursor:
         # the list itself stays private until the survey opens
         if _survey_opened_at(cursor) is None:
             return []
         cursor.execute(
-            'SELECT b.* FROM survey_candidates sc JOIN books b ON b.id = sc.book_id WHERE sc.year = %s',
+            'SELECT b.* FROM survey_candidates sc JOIN books b ON b.id = sc.book_id WHERE sc.year = %s ORDER BY b.id',
             (SURVEY_YEAR,),
         )
-        columns = [desc[0] for desc in cursor.description]
-        rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
-    finally:
-        conn.close()
-    return rows
+        return cursor.fetchall()
 
 
 @app.get('/api/survey/response')
 def get_survey_response(current_user: dict = Depends(get_current_user)):
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db() as cursor:
         member_id = require_member(cursor, current_user)
         cursor.execute(
             'SELECT id, books_read_count, open_text, updated_at FROM survey_responses WHERE year = %s AND member_id = %s',
             (SURVEY_YEAR, member_id),
         )
-        row = cursor.fetchone()
-        if not row:
+        response = cursor.fetchone()
+        if not response:
             return {'favorite_book_ids': [], 'least_favorite_book_ids': [], 'books_read_count': None, 'open_text': None,
                     'updated_at': None}
-        response_id, books_read_count, open_text, updated_at = row
-
-        cursor.execute('SELECT book_id, kind FROM survey_response_books WHERE response_id = %s', (response_id,))
-        favorite_ids, least_favorite_ids = [], []
-        for book_id, kind in cursor.fetchall():
-            (favorite_ids if kind == 'favorite' else least_favorite_ids).append(book_id)
-    finally:
-        conn.close()
+        cursor.execute('SELECT book_id, kind FROM survey_response_books WHERE response_id = %s', (response['id'],))
+        picks = cursor.fetchall()
     return {
-        'favorite_book_ids': favorite_ids,
-        'least_favorite_book_ids': least_favorite_ids,
-        'books_read_count': books_read_count,
-        'open_text': open_text,
+        'favorite_book_ids': [p['book_id'] for p in picks if p['kind'] == 'favorite'],
+        'least_favorite_book_ids': [p['book_id'] for p in picks if p['kind'] != 'favorite'],
+        'books_read_count': response['books_read_count'],
+        'open_text': response['open_text'],
         # when the member last saved it — the page says "you've already answered"
-        'updated_at': updated_at.isoformat(),
+        'updated_at': response['updated_at'].isoformat(),
     }
 
 
@@ -980,22 +792,19 @@ class SurveyResponseData(BaseModel):
 
 @app.put('/api/survey/response')
 def put_survey_response(data: SurveyResponseData, current_user: dict = Depends(get_current_user)):
-    if _survey_is_closed():
+    if survey_is_closed():
         raise HTTPException(status_code=403, detail='Приём ответов уже закрыт')
 
     favorite_ids = dedup_book_ids(data.favorite_book_ids)
     least_favorite_ids = dedup_book_ids(data.least_favorite_book_ids)
 
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db('Не удалось сохранить ответ') as cursor:
         if _survey_opened_at(cursor) is None:
             raise HTTPException(status_code=403, detail='Опрос ещё не открыт')
         member_id = require_member(cursor, current_user)
         cursor.execute('SELECT book_id FROM survey_candidates WHERE year = %s', (SURVEY_YEAR,))
-        candidate_ids = {r[0] for r in cursor.fetchall()}
-        submitted_ids = set(favorite_ids) | set(least_favorite_ids)
-        if not submitted_ids <= candidate_ids:
+        candidate_ids = {r['book_id'] for r in cursor.fetchall()}
+        if not set(favorite_ids) | set(least_favorite_ids) <= candidate_ids:
             raise HTTPException(status_code=400, detail='Среди выбранных книг есть те, что не участвуют в премии')
 
         if data.books_read_count is not None and not (0 <= data.books_read_count <= len(candidate_ids)):
@@ -1011,77 +820,52 @@ def put_survey_response(data: SurveyResponseData, current_user: dict = Depends(g
             ''',
             (SURVEY_YEAR, member_id, data.books_read_count, data.open_text),
         )
-        response_id = cursor.fetchone()[0]
+        response_id = cursor.fetchone()['id']
 
         cursor.execute('DELETE FROM survey_response_books WHERE response_id = %s', (response_id,))
-        for book_id in favorite_ids:
-            cursor.execute(
-                'INSERT INTO survey_response_books (response_id, book_id, kind) VALUES (%s, %s, %s)',
-                (response_id, book_id, 'favorite'),
-            )
-        for book_id in least_favorite_ids:
-            cursor.execute(
-                'INSERT INTO survey_response_books (response_id, book_id, kind) VALUES (%s, %s, %s)',
-                (response_id, book_id, 'least_favorite'),
-            )
-
-        conn.commit()
+        for kind, book_ids in (('favorite', favorite_ids), ('least_favorite', least_favorite_ids)):
+            for book_id in book_ids:
+                cursor.execute(
+                    'INSERT INTO survey_response_books (response_id, book_id, kind) VALUES (%s, %s, %s)',
+                    (response_id, book_id, kind),
+                )
         return {'ok': True}
-    except HTTPException:
-        raise
-    except Exception:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail='Не удалось сохранить ответ')
-    finally:
-        conn.close()
 
 
 @app.get('/api/survey/open-texts')
 def get_survey_open_texts(year: int | None = None):
     # Any past year's texts are public; the current year's only once the survey has closed
     year = year or SURVEY_YEAR
-    if year > SURVEY_YEAR or (year == SURVEY_YEAR and not _survey_is_closed()):
+    if year > SURVEY_YEAR or (year == SURVEY_YEAR and not survey_is_closed()):
         return []
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db() as cursor:
         cursor.execute(
             "SELECT open_text FROM survey_responses WHERE year = %s AND open_text IS NOT NULL AND open_text != ''",
             (year,),
         )
-        rows = cursor.fetchall()
-    finally:
-        conn.close()
-    return [r[0] for r in rows]
+        return [r['open_text'] for r in cursor.fetchall()]
 
 
 # Second round: only ever for "Книга года" (the anti-award never has one —
 # tied anti-books share the place), so at most one per year.
 @app.get('/api/survey/tiebreak')
 def get_survey_tiebreak():
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db() as cursor:
         cursor.execute('SELECT id, deadline, resolved FROM survey_tiebreaks WHERE year = %s', (SURVEY_YEAR,))
-        row = cursor.fetchone()
-        if not row:
+        tiebreak = cursor.fetchone()
+        if not tiebreak:
             return None
-        tb_id, deadline, resolved = row
-        cursor.execute('SELECT book_id FROM survey_tiebreak_candidates WHERE tiebreak_id = %s', (tb_id,))
+        cursor.execute('SELECT book_id FROM survey_tiebreak_candidates WHERE tiebreak_id = %s', (tiebreak['id'],))
         return {
-            'deadline': deadline.isoformat(),
-            'candidate_book_ids': [r[0] for r in cursor.fetchall()],
-            'resolved': resolved,
+            'deadline': tiebreak['deadline'].isoformat(),
+            'candidate_book_ids': [r['book_id'] for r in cursor.fetchall()],
+            'resolved': tiebreak['resolved'],
         }
-    finally:
-        conn.close()
 
 
 @app.get('/api/survey/tiebreak/vote')
 def get_tiebreak_vote(current_user: dict = Depends(get_current_user)):
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db() as cursor:
         member_id = require_member(cursor, current_user)
         cursor.execute(
             '''
@@ -1093,9 +877,7 @@ def get_tiebreak_vote(current_user: dict = Depends(get_current_user)):
             (SURVEY_YEAR, member_id),
         )
         row = cursor.fetchone()
-    finally:
-        conn.close()
-    return {'book_id': row[0] if row else None}
+    return {'book_id': row['book_id'] if row else None}
 
 
 class TiebreakVoteData(BaseModel):
@@ -1103,25 +885,19 @@ class TiebreakVoteData(BaseModel):
 
 @app.put('/api/survey/tiebreak/vote')
 def put_tiebreak_vote(data: TiebreakVoteData, current_user: dict = Depends(get_current_user)):
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db('Не удалось сохранить голос') as cursor:
         member_id = require_member(cursor, current_user)
-        cursor.execute(
-            'SELECT id, deadline FROM survey_tiebreaks WHERE year = %s',
-            (SURVEY_YEAR,),
-        )
-        row = cursor.fetchone()
-        if not row:
+        cursor.execute('SELECT id, deadline FROM survey_tiebreaks WHERE year = %s', (SURVEY_YEAR,))
+        tiebreak = cursor.fetchone()
+        if not tiebreak:
             raise HTTPException(status_code=404, detail='Тай-брейк не найден')
-        tiebreak_id, deadline = row
 
-        if datetime.now(timezone.utc) > deadline:
+        if datetime.now(timezone.utc) > tiebreak['deadline']:
             raise HTTPException(status_code=403, detail='Приём голосов второго тура уже закрыт')
 
         cursor.execute(
             'SELECT 1 FROM survey_tiebreak_candidates WHERE tiebreak_id = %s AND book_id = %s',
-            (tiebreak_id, data.book_id),
+            (tiebreak['id'], data.book_id),
         )
         if not cursor.fetchone():
             raise HTTPException(status_code=400, detail='Эта книга не участвует во втором туре')
@@ -1133,21 +909,20 @@ def put_tiebreak_vote(data: TiebreakVoteData, current_user: dict = Depends(get_c
             ON CONFLICT (tiebreak_id, member_id)
             DO UPDATE SET book_id = EXCLUDED.book_id, updated_at = now()
             ''',
-            (tiebreak_id, member_id, data.book_id),
+            (tiebreak['id'], member_id, data.book_id),
         )
-
-        conn.commit()
         return {'ok': True}
-    except HTTPException:
-        raise
-    except Exception:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail='Не удалось сохранить голос')
-    finally:
-        conn.close()
 
 
 # --- Auth ---
+
+def _session(user_id: int, name: str, auth_method: str, member_id: int | None) -> dict:
+    """What both logins return: a JWT plus who it belongs to."""
+    return {
+        'access_token': create_access_token(user_id, name, auth_method), 'token_type': 'bearer',
+        'user_id': user_id, 'name': name, 'member_id': member_id,
+    }
+
 
 class LoginData(BaseModel):
     username: str
@@ -1155,9 +930,7 @@ class LoginData(BaseModel):
 
 @app.post('/api/auth/login')
 def login(data: LoginData):
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db() as cursor:
         cursor.execute(
             'SELECT id, username FROM users WHERE username = %s AND password_hash = %s',
             (data.username, hash_password(data.password))
@@ -1165,12 +938,8 @@ def login(data: LoginData):
         user = cursor.fetchone()
         if not user:
             raise HTTPException(status_code=401, detail='Неверный логин или пароль')
-        member_id = resolve_current_member_id(cursor, {'auth_method': 'password', 'name': user[1]})
-    finally:
-        conn.close()
-
-    token = create_access_token(user[0], user[1], 'password')
-    return {'access_token': token, 'token_type': 'bearer', 'user_id': user[0], 'name': user[1], 'member_id': member_id}
+        member_id = member_id_by_username(cursor, user['username'])
+    return _session(user['id'], user['username'], 'password', member_id)
 
 
 class TelegramLoginData(BaseModel):
@@ -1198,30 +967,16 @@ def telegram_login(data: TelegramLoginData):
     fullname = ' '.join(part for part in (data.first_name, data.last_name) if part) or None
     display_name = data.username or fullname or str(data.id)
 
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db('Не удалось выполнить вход') as cursor:
         member_id = find_or_create_member(cursor, data.id, data.username, fullname)
-        conn.commit()
-        print(f'[telegram-login] member_id={member_id} telegram_id={data.id} username={data.username}')
-    except Exception:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail='Не удалось выполнить вход')
-    finally:
-        conn.close()
+    print(f'[telegram-login] member_id={member_id} telegram_id={data.id} username={data.username}')
+    return _session(member_id, display_name, 'telegram', member_id)
 
-    token = create_access_token(member_id, display_name, 'telegram')
-    return {'access_token': token, 'token_type': 'bearer', 'user_id': member_id, 'name': display_name, 'member_id': member_id}
 
 @app.get('/api/auth/me')
 def get_me(current_user: dict = Depends(get_current_user)):
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db() as cursor:
         member_id = resolve_current_member_id(cursor, current_user)
-    finally:
-        conn.close()
-
     return {
         'user_id': current_user['user_id'],
         'name': current_user['name'],
@@ -1240,9 +995,7 @@ def update_account(data: UpdateAccountData, current_user: dict = Depends(get_cur
     if current_user['auth_method'] != 'password':
         raise HTTPException(status_code=400, detail='Смена пароля недоступна для входа через Telegram')
 
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
+    with db('Не удалось обновить данные') as cursor:
         cursor.execute(
             'SELECT id FROM users WHERE id = %s AND password_hash = %s',
             (current_user['user_id'], hash_password(data.current_password))
@@ -1250,28 +1003,16 @@ def update_account(data: UpdateAccountData, current_user: dict = Depends(get_cur
         if not cursor.fetchone():
             raise HTTPException(status_code=401, detail='Неверный пароль')
 
-        updates = []
-        params = []
+        updates = {}
         if data.new_username:
-            updates.append('username = %s')
-            params.append(data.new_username)
+            updates['username'] = data.new_username
         if data.new_password:
-            updates.append('password_hash = %s')
-            params.append(hash_password(data.new_password))
-
+            updates['password_hash'] = hash_password(data.new_password)
         if updates:
-            params.append(current_user['user_id'])
-            cursor.execute(f'UPDATE users SET {", ".join(updates)} WHERE id = %s', params)
-            conn.commit()
+            assignments = ', '.join(f'{column} = %s' for column in updates)
+            cursor.execute(f'UPDATE users SET {assignments} WHERE id = %s', [*updates.values(), current_user['user_id']])
 
         cursor.execute('SELECT id, username FROM users WHERE id = %s', (current_user['user_id'],))
         updated = cursor.fetchone()
-        member_id = resolve_current_member_id(cursor, {'auth_method': 'password', 'name': updated[1]})
-        return {'ok': True, 'user_id': updated[0], 'name': updated[1], 'member_id': member_id}
-    except HTTPException:
-        raise
-    except Exception:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail='Не удалось обновить данные')
-    finally:
-        conn.close()
+        member_id = member_id_by_username(cursor, updated['username'])
+        return {'ok': True, 'user_id': updated['id'], 'name': updated['username'], 'member_id': member_id}

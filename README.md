@@ -129,6 +129,6 @@ auth.py         # JWT auth
 db.py           # DB connection
 matching.py     # Fuzzy string matching
 survey.py       # Book of the Year survey helpers
-finalize_survey.py, close_tiebreak.py, prepare_survey_candidates.py  # one-off survey scripts
+finalize_survey.py, prepare_survey_candidates.py  # survey scripts (finalize = the bot's /finalize)
 cover_search.py # Cover lookup via Google Books and LitRes
 ```
