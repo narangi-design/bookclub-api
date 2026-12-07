@@ -21,6 +21,7 @@ from auth import hash_password, create_access_token, get_current_user, verify_te
 from matching import find_match, dedup_book_ids, search_books, TITLE_MATCH_THRESHOLD, AUTHOR_MATCH_THRESHOLD
 from cover_search import find_covers, cover_url_from_ref
 from club import club_state
+from meetings import upcoming_meeting
 from survey import current_survey, survey_is_closed
 from finalize_survey import run_finalize_survey
 
@@ -626,7 +627,35 @@ def bot_finalize_survey():
         return run_finalize_survey(cursor)
 
 
+class MeetingData(BaseModel):
+    starts_at: datetime
+    chat_id: int
+    message_id: int
+
+
+@bot_router.post('/meetings')
+def bot_save_meeting(data: MeetingData):
+    """A confirmed /meeting announcement (a reschedule is just a newer row)."""
+    with db('Не удалось сохранить встречу') as cursor:
+        cursor.execute(
+            'INSERT INTO meetings (starts_at, chat_id, message_id) VALUES (%s, %s, %s) RETURNING id',
+            (data.starts_at, data.chat_id, data.message_id),
+        )
+        return {'id': cursor.fetchone()['id']}
+
+
 app.include_router(bot_router)
+
+
+@app.get('/api/meetings/next')
+def get_next_meeting(current_user: dict = Depends(get_current_user)):
+    """The upcoming meeting from the bot's last /meeting announcement, or
+    null. Members only: it carries the club's Zoom link."""
+    with db() as cursor:
+        cursor.execute('SELECT starts_at, chat_id, message_id FROM meetings ORDER BY id DESC LIMIT 1')
+        latest = cursor.fetchone()
+    message_url = telegram_message_url(latest['chat_id'], latest['message_id']) if latest else None
+    return {'meeting': upcoming_meeting(latest, datetime.now(timezone.utc), os.getenv('MEETING_ZOOM_URL'), message_url)}
 
 
 @app.get('/api/club-status')
