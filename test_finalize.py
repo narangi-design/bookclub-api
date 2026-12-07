@@ -1,7 +1,20 @@
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 import finalize_survey
+from survey import default_deadlines
+
+YEAR = 2026
+_deadline, _tiebreak = default_deadlines(YEAR)
+SURVEY = {'year': YEAR, 'deadline': _deadline, 'tiebreak_deadline': _tiebreak, 'opened_at': None}
+
+
+@pytest.fixture(autouse=True)
+def _survey_row():
+    with patch.object(finalize_survey, 'current_survey', return_value=SURVEY):
+        yield
 
 
 def _cursor(already_closed=False, tiebreak=None, fetchall=()):
@@ -20,7 +33,7 @@ def test_refuses_before_deadline_without_writing():
     with patch.object(finalize_survey, 'survey_is_closed', return_value=False):
         result = finalize_survey.run_finalize_survey(cursor)
     assert result['status'] == 'still_open'
-    assert result['deadline'] == finalize_survey.SURVEY_DEADLINE.isoformat()
+    assert result['deadline'] == _deadline.isoformat()
     assert not _writes(cursor)
 
 
@@ -48,7 +61,7 @@ def test_second_round_past_deadline_is_closed_with_its_winner():
     assert result == {'status': 'tiebreak_closed', 'winner_book_id': 6}
     writes = _writes(cursor)
     assert ('UPDATE award_votes SET round2_votes = %s WHERE year = %s AND book_id = %s',
-            (2, finalize_survey.SURVEY_YEAR, 6)) in writes
+            (2, YEAR, 6)) in writes
     assert any('is_winner' in sql and params[0] == 6 for sql, params in writes)
     assert ('UPDATE survey_tiebreaks SET resolved = true WHERE id = %s', (7,)) in writes
 

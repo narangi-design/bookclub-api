@@ -1,5 +1,7 @@
-"""One-off, run manually before opening the Book of the Year survey (before
-/survey_start): builds a draft candidate list for SURVEY_YEAR by
+"""Run by hand before opening the year's Book of the Year survey (before
+/survey_start): sets the year up in `surveys` — the year with the latest row
+is the current one everywhere (site, api, bot) — and builds a draft
+candidate list for it by
 approximating each read book's discussion date as the elected_at date of the
 NEXT book (the club opens a new vote right after discussing the current
 pick — see survey.compute_discussion_years), then inserts the draft into
@@ -11,7 +13,12 @@ separately) — and adjust survey_candidates by hand (INSERT/DELETE) before the
 survey opens if the heuristic got something wrong.
 
 Usage:
-    python prepare_survey_candidates.py [year]   # default: survey.SURVEY_YEAR
+    python prepare_survey_candidates.py 2027
+    python prepare_survey_candidates.py 2027 --deadline 2028-01-09 --tiebreak 2028-01-11
+
+The deadlines are days, each lasting until 23:59 Moscow time; by default
+8 and 10 January of the next year (survey.DEFAULT_*). Re-running with other
+dates moves them, also after the survey has opened (opened_at is kept).
 
 Reads DATABASE_URL from the environment, same as main.py. Safe to re-run for
 the same year before the survey opens (upserts, doesn't duplicate) — but note
@@ -19,20 +26,42 @@ it will NOT remove a book you deleted from survey_candidates by hand if the
 heuristic still thinks it belongs; re-review the printed list after
 re-running.
 """
-import sys
+import argparse
+from datetime import date
 
 from dotenv import load_dotenv
 
 from db import db
-from survey import SURVEY_YEAR, compute_discussion_years
+from survey import compute_discussion_years, default_deadlines, end_of_day
 
 load_dotenv()
 
 
 def main():
-    year = int(sys.argv[1]) if len(sys.argv) > 1 else SURVEY_YEAR
+    parser = argparse.ArgumentParser()
+    parser.add_argument('year', type=int)
+    parser.add_argument('--deadline', type=date.fromisoformat, help='last day for answers, YYYY-MM-DD')
+    parser.add_argument('--tiebreak', type=date.fromisoformat, help='last day of the second round, YYYY-MM-DD')
+    args = parser.parse_args()
+    year = args.year
+    deadline, tiebreak_deadline = default_deadlines(year)
+    if args.deadline:
+        deadline = end_of_day(args.deadline)
+    if args.tiebreak:
+        tiebreak_deadline = end_of_day(args.tiebreak)
+    if tiebreak_deadline <= deadline:
+        parser.error('второй тур должен заканчиваться позже основного дедлайна')
 
     with db() as cursor:
+        cursor.execute(
+            '''
+            INSERT INTO surveys (year, deadline, tiebreak_deadline) VALUES (%s, %s, %s)
+            ON CONFLICT (year) DO UPDATE SET deadline = EXCLUDED.deadline, tiebreak_deadline = EXCLUDED.tiebreak_deadline
+            ''',
+            (year, deadline, tiebreak_deadline),
+        )
+        print(f'Премия {year}: ответы до {deadline:%d.%m.%Y %H:%M}, второй тур до {tiebreak_deadline:%d.%m.%Y %H:%M} (МСК).\n')
+
         cursor.execute("SELECT id, elected_at FROM books WHERE status = 'read' AND elected_at IS NOT NULL")
         books = cursor.fetchall()
         books_by_id = {b['id']: b for b in books}

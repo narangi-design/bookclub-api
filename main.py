@@ -21,7 +21,7 @@ from auth import hash_password, create_access_token, get_current_user, verify_te
 from matching import find_match, dedup_book_ids, search_books, TITLE_MATCH_THRESHOLD, AUTHOR_MATCH_THRESHOLD
 from cover_search import find_covers, cover_url_from_ref
 from club import club_state
-from survey import SURVEY_YEAR, SURVEY_DEADLINE, survey_is_closed
+from survey import current_survey, survey_is_closed
 from finalize_survey import run_finalize_survey
 
 load_dotenv()
@@ -31,11 +31,13 @@ load_dotenv()
 POLL_RECENCY_BOOST = 90
 
 
-def _survey_opened_at(cursor) -> datetime | None:
-    """When the bot's /survey_start opened this year's survey; None = not yet."""
-    cursor.execute('SELECT opened_at FROM survey_openings WHERE year = %s', (SURVEY_YEAR,))
-    row = cursor.fetchone()
-    return row['opened_at'] if row else None
+def _survey(cursor) -> dict:
+    """The current year's survey (see survey.current_survey); 404 before the
+    first year's row exists. `opened_at` is None until the bot's /survey_start."""
+    survey = current_survey(cursor)
+    if survey is None:
+        raise HTTPException(status_code=404, detail='Премия ещё не заведена')
+    return survey
 
 
 app = FastAPI()
@@ -611,14 +613,11 @@ def bot_add_recommendation(data: BotAddRecommendationData):
 def bot_open_survey():
     """Opens this year's survey (idempotent: a second call keeps the first time)."""
     with db() as cursor:
-        cursor.execute(
-            'INSERT INTO survey_openings (year) VALUES (%s) ON CONFLICT (year) DO NOTHING RETURNING opened_at',
-            (SURVEY_YEAR,),
-        )
-        row = cursor.fetchone()
-        already_open = row is None
-        opened_at = _survey_opened_at(cursor) if already_open else row['opened_at']
-    return {'opened_at': opened_at.isoformat(), 'already_open': already_open}
+        survey = _survey(cursor)
+        if survey['opened_at'] is not None:
+            return {'opened_at': survey['opened_at'].isoformat(), 'already_open': True}
+        cursor.execute('UPDATE surveys SET opened_at = now() WHERE year = %s RETURNING opened_at', (survey['year'],))
+        return {'opened_at': cursor.fetchone()['opened_at'].isoformat(), 'already_open': False}
 
 
 @bot_router.post('/survey/finalize')
@@ -734,28 +733,30 @@ def require_member(cursor, current_user: dict) -> int:
 @app.get('/api/survey/meta')
 def get_survey_meta():
     with db() as cursor:
-        cursor.execute('SELECT COUNT(*) AS n FROM survey_candidates WHERE year = %s', (SURVEY_YEAR,))
+        survey = _survey(cursor)
+        cursor.execute('SELECT COUNT(*) AS n FROM survey_candidates WHERE year = %s', (survey['year'],))
         candidate_count = cursor.fetchone()['n']
-        opened_at = _survey_opened_at(cursor)
+    opened_at = survey['opened_at']
     return {
-        'year': SURVEY_YEAR,
-        'deadline': SURVEY_DEADLINE.isoformat(),
+        'year': survey['year'],
+        'deadline': survey['deadline'].isoformat(),
         'candidate_count': candidate_count,
         # null until /survey_start — the site shows a "coming soon" stub instead of the survey
         'opened_at': opened_at.isoformat() if opened_at else None,
-        'is_closed': survey_is_closed(),
+        'is_closed': survey_is_closed(survey),
     }
 
 
 @app.get('/api/survey/candidates')
 def get_survey_candidates():
     with db() as cursor:
+        survey = _survey(cursor)
         # the list itself stays private until the survey opens
-        if _survey_opened_at(cursor) is None:
+        if survey['opened_at'] is None:
             return []
         cursor.execute(
             'SELECT b.* FROM survey_candidates sc JOIN books b ON b.id = sc.book_id WHERE sc.year = %s ORDER BY b.id',
-            (SURVEY_YEAR,),
+            (survey['year'],),
         )
         return cursor.fetchall()
 
@@ -766,7 +767,7 @@ def get_survey_response(current_user: dict = Depends(get_current_user)):
         member_id = require_member(cursor, current_user)
         cursor.execute(
             'SELECT id, books_read_count, open_text, updated_at FROM survey_responses WHERE year = %s AND member_id = %s',
-            (SURVEY_YEAR, member_id),
+            (_survey(cursor)['year'], member_id),
         )
         response = cursor.fetchone()
         if not response:
@@ -792,17 +793,18 @@ class SurveyResponseData(BaseModel):
 
 @app.put('/api/survey/response')
 def put_survey_response(data: SurveyResponseData, current_user: dict = Depends(get_current_user)):
-    if survey_is_closed():
-        raise HTTPException(status_code=403, detail='Приём ответов уже закрыт')
-
     favorite_ids = dedup_book_ids(data.favorite_book_ids)
     least_favorite_ids = dedup_book_ids(data.least_favorite_book_ids)
 
     with db('Не удалось сохранить ответ') as cursor:
-        if _survey_opened_at(cursor) is None:
+        survey = _survey(cursor)
+        if survey_is_closed(survey):
+            raise HTTPException(status_code=403, detail='Приём ответов уже закрыт')
+        if survey['opened_at'] is None:
             raise HTTPException(status_code=403, detail='Опрос ещё не открыт')
+        year = survey['year']
         member_id = require_member(cursor, current_user)
-        cursor.execute('SELECT book_id FROM survey_candidates WHERE year = %s', (SURVEY_YEAR,))
+        cursor.execute('SELECT book_id FROM survey_candidates WHERE year = %s', (year,))
         candidate_ids = {r['book_id'] for r in cursor.fetchall()}
         if not set(favorite_ids) | set(least_favorite_ids) <= candidate_ids:
             raise HTTPException(status_code=400, detail='Среди выбранных книг есть те, что не участвуют в премии')
@@ -818,7 +820,7 @@ def put_survey_response(data: SurveyResponseData, current_user: dict = Depends(g
             DO UPDATE SET books_read_count = EXCLUDED.books_read_count, open_text = EXCLUDED.open_text, updated_at = now()
             RETURNING id
             ''',
-            (SURVEY_YEAR, member_id, data.books_read_count, data.open_text),
+            (year, member_id, data.books_read_count, data.open_text),
         )
         response_id = cursor.fetchone()['id']
 
@@ -835,10 +837,11 @@ def put_survey_response(data: SurveyResponseData, current_user: dict = Depends(g
 @app.get('/api/survey/open-texts')
 def get_survey_open_texts(year: int | None = None):
     # Any past year's texts are public; the current year's only once the survey has closed
-    year = year or SURVEY_YEAR
-    if year > SURVEY_YEAR or (year == SURVEY_YEAR and not survey_is_closed()):
-        return []
     with db() as cursor:
+        survey = _survey(cursor)
+        year = year or survey['year']
+        if year > survey['year'] or (year == survey['year'] and not survey_is_closed(survey)):
+            return []
         cursor.execute(
             "SELECT open_text FROM survey_responses WHERE year = %s AND open_text IS NOT NULL AND open_text != ''",
             (year,),
@@ -851,7 +854,7 @@ def get_survey_open_texts(year: int | None = None):
 @app.get('/api/survey/tiebreak')
 def get_survey_tiebreak():
     with db() as cursor:
-        cursor.execute('SELECT id, deadline, resolved FROM survey_tiebreaks WHERE year = %s', (SURVEY_YEAR,))
+        cursor.execute('SELECT id, deadline, resolved FROM survey_tiebreaks WHERE year = %s', (_survey(cursor)['year'],))
         tiebreak = cursor.fetchone()
         if not tiebreak:
             return None
@@ -874,7 +877,7 @@ def get_tiebreak_vote(current_user: dict = Depends(get_current_user)):
             JOIN survey_tiebreaks tb ON tb.id = tv.tiebreak_id
             WHERE tb.year = %s AND tv.member_id = %s
             ''',
-            (SURVEY_YEAR, member_id),
+            (_survey(cursor)['year'], member_id),
         )
         row = cursor.fetchone()
     return {'book_id': row['book_id'] if row else None}
@@ -887,7 +890,7 @@ class TiebreakVoteData(BaseModel):
 def put_tiebreak_vote(data: TiebreakVoteData, current_user: dict = Depends(get_current_user)):
     with db('Не удалось сохранить голос') as cursor:
         member_id = require_member(cursor, current_user)
-        cursor.execute('SELECT id, deadline FROM survey_tiebreaks WHERE year = %s', (SURVEY_YEAR,))
+        cursor.execute('SELECT id, deadline FROM survey_tiebreaks WHERE year = %s', (_survey(cursor)['year'],))
         tiebreak = cursor.fetchone()
         if not tiebreak:
             raise HTTPException(status_code=404, detail='Тай-брейк не найден')

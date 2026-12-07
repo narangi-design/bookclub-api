@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 
 from survey import tally_votes, find_leaders, compute_discussion_years
 
@@ -77,3 +77,10 @@ class TestComputeDiscussionYears:
     def test_single_book_has_no_successor(self):
         books = [{'id': 1, 'elected_at': date(2026, 1, 1)}]
         assert compute_discussion_years(books) == {1: None}
+
+
+def test_default_deadlines_are_end_of_day_moscow_in_january_next_year():
+    from survey import default_deadlines, MOSCOW_TZ
+    deadline, tiebreak = default_deadlines(2026)
+    assert deadline == datetime(2027, 1, 8, 23, 59, 59, tzinfo=MOSCOW_TZ)
+    assert tiebreak == datetime(2027, 1, 10, 23, 59, 59, tzinfo=MOSCOW_TZ)

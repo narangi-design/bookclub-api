@@ -1,12 +1,12 @@
 """Closes the year's Book of the Year survey, one step per run — whichever
 step the year is at (the bot's /finalize, or `python finalize_survey.py`):
 
-1. Before SURVEY_DEADLINE: nothing — status 'still_open'.
+1. Before the year's deadline (its `surveys` row): nothing — status 'still_open'.
 2. After it, not counted yet: aggregates survey_response_books into
    award_votes/award_events, so the dashboard picks the year up — status
    'finalized'. If two or more books tie for the most "favorite" votes, also
    opens the «Книга года» second round (a survey_tiebreaks row with its
-   candidates, deadline TIEBREAK_DEADLINE). The anti-award never gets one:
+   candidates, deadline the row's tiebreak_deadline). The anti-award never gets one:
    tied anti-books simply share the place.
 3. Second round still running: nothing — status 'pending_tiebreak'.
 4. Second round past its deadline: tallies survey_tiebreak_votes into
@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from dotenv import load_dotenv
 
 from db import db
-from survey import MOSCOW_TZ, SURVEY_YEAR, SURVEY_DEADLINE, TIEBREAK_DEADLINE, survey_is_closed, tally_votes, find_leaders
+from survey import MOSCOW_TZ, current_survey, survey_is_closed, tally_votes, find_leaders
 
 load_dotenv()
 
@@ -39,22 +39,27 @@ def run_finalize_survey(cursor) -> dict:
     """Does the actual work against an open cursor — no connection lifecycle,
     no printing, so the same logic serves both the CLI and the HTTP endpoint.
     Does not commit; the caller owns the transaction."""
-    cursor.execute('SELECT 1 FROM award_events WHERE year = %s', (SURVEY_YEAR,))
+    survey = current_survey(cursor)
+    if survey is None:
+        raise RuntimeError('В таблице surveys нет ни одного года — заведи его prepare_survey_candidates.py')
+    year = survey['year']
+
+    cursor.execute('SELECT 1 FROM award_events WHERE year = %s', (year,))
     already_closed = cursor.fetchone() is not None
 
-    cursor.execute('SELECT id, deadline FROM survey_tiebreaks WHERE year = %s AND resolved = false', (SURVEY_YEAR,))
+    cursor.execute('SELECT id, deadline FROM survey_tiebreaks WHERE year = %s AND resolved = false', (year,))
     tiebreak = cursor.fetchone()
 
     if already_closed and tiebreak:
         if datetime.now(timezone.utc) <= tiebreak['deadline']:
             return {'status': 'pending_tiebreak', 'tiebreak_deadline': tiebreak['deadline'].astimezone(MOSCOW_TZ).isoformat()}
-        return _close_tiebreak(cursor, tiebreak['id'])
+        return _close_tiebreak(cursor, year, tiebreak['id'])
     if already_closed:
         return {'status': 'already_closed'}
     # Answers are still coming in — counting now would freeze the year on a
     # partial tally (a later run is a no-op once award_events exists)
-    if not survey_is_closed():
-        return {'status': 'still_open', 'deadline': SURVEY_DEADLINE.isoformat()}
+    if not survey_is_closed(survey):
+        return {'status': 'still_open', 'deadline': survey['deadline'].isoformat()}
 
     cursor.execute(
         '''
@@ -63,11 +68,11 @@ def run_finalize_survey(cursor) -> dict:
         JOIN survey_responses sr ON sr.id = srb.response_id
         WHERE sr.year = %s
         ''',
-        (SURVEY_YEAR,),
+        (year,),
     )
     tallies = tally_votes([(r['book_id'], r['kind']) for r in cursor.fetchall()])
 
-    cursor.execute('SELECT book_id FROM survey_candidates WHERE year = %s', (SURVEY_YEAR,))
+    cursor.execute('SELECT book_id FROM survey_candidates WHERE year = %s', (year,))
     for r in cursor.fetchall():
         tallies.setdefault(r['book_id'], {'liked': 0, 'disliked': 0})
 
@@ -81,19 +86,19 @@ def run_finalize_survey(cursor) -> dict:
             INSERT INTO award_votes (year, book_id, liked_votes, disliked_votes, round2_votes, is_winner)
             VALUES (%s, %s, %s, %s, NULL, %s)
             ''',
-            (SURVEY_YEAR, book_id, t['liked'], t['disliked'], is_winner),
+            (year, book_id, t['liked'], t['disliked'], is_winner),
         )
 
-    cursor.execute('SELECT COUNT(*) AS n FROM survey_responses WHERE year = %s', (SURVEY_YEAR,))
+    cursor.execute('SELECT COUNT(*) AS n FROM survey_responses WHERE year = %s', (year,))
     total_voters = cursor.fetchone()['n']
-    cursor.execute('INSERT INTO award_events (year, total_voters) VALUES (%s, %s)', (SURVEY_YEAR, total_voters))
+    cursor.execute('INSERT INTO award_events (year, total_voters) VALUES (%s, %s)', (year, total_voters))
 
-    tiebreak_deadline = TIEBREAK_DEADLINE
+    tiebreak_deadline = survey['tiebreak_deadline']
     tiebreak_opened = len(favorite_leaders) > 1
     if tiebreak_opened:
         cursor.execute(
             'INSERT INTO survey_tiebreaks (year, deadline) VALUES (%s, %s) RETURNING id',
-            (SURVEY_YEAR, tiebreak_deadline),
+            (year, tiebreak_deadline),
         )
         tiebreak_id = cursor.fetchone()['id']
         for book_id in favorite_leaders:
@@ -111,7 +116,7 @@ def run_finalize_survey(cursor) -> dict:
     }
 
 
-def _close_tiebreak(cursor, tiebreak_id: int) -> dict:
+def _close_tiebreak(cursor, year: int, tiebreak_id: int) -> dict:
     """Step 4: the «Книга года» second round is past its deadline — write its
     votes into award_votes.round2_votes and pick the winner."""
     cursor.execute('SELECT book_id FROM survey_tiebreak_candidates WHERE tiebreak_id = %s', (tiebreak_id,))
@@ -129,11 +134,11 @@ def _close_tiebreak(cursor, tiebreak_id: int) -> dict:
     for book_id, votes in vote_counts.items():
         cursor.execute(
             'UPDATE award_votes SET round2_votes = %s WHERE year = %s AND book_id = %s',
-            (votes, SURVEY_YEAR, book_id),
+            (votes, year, book_id),
         )
     cursor.execute(
         'UPDATE award_votes SET is_winner = (book_id = %s) WHERE year = %s AND book_id = ANY(%s)',
-        (winner_id, SURVEY_YEAR, list(vote_counts.keys())),
+        (winner_id, year, list(vote_counts.keys())),
     )
     cursor.execute('UPDATE survey_tiebreaks SET resolved = true WHERE id = %s', (tiebreak_id,))
     return {'status': 'tiebreak_closed', 'winner_book_id': winner_id}
@@ -142,10 +147,11 @@ def _close_tiebreak(cursor, tiebreak_id: int) -> dict:
 def main():
     with db() as cursor:
         result = run_finalize_survey(cursor)
+        year = current_survey(cursor)['year']
 
     status = result['status']
     if status == 'still_open':
-        print(f"Приём ответов за {SURVEY_YEAR} год ещё идёт (до {result['deadline']}) — считать рано.")
+        print(f"Приём ответов за {year} год ещё идёт (до {result['deadline']}) — считать рано.")
     elif status == 'pending_tiebreak':
         print(f"Второй тур за «Книгу года» ещё идёт (до {result['tiebreak_deadline']}) — запусти после дедлайна.")
     elif status == 'tiebreak_closed':
@@ -154,11 +160,11 @@ def main():
         print(f"[!] Второй тур тоже закончился ничьей или без голосов ({result['leader_book_ids']}) — "
               f"ничего не проставлено, реши вручную через SQL.")
     elif status == 'already_closed':
-        print(f'Год {SURVEY_YEAR} уже посчитан, пересчитывать нечего.')
+        print(f'Год {year} уже посчитан, пересчитывать нечего.')
     else:
         if result['tiebreak_opened']:
             print(f"Ничья за «Книгу года» — открыт второй тур, дедлайн {result['tiebreak_deadline']}.")
-        print(f"Готово: {SURVEY_YEAR} год посчитан, {result['total_voters']} проголосовавших, "
+        print(f"Готово: {year} год посчитан, {result['total_voters']} проголосовавших, "
               f"{result['books_counted']} книг в award_votes.")
 
 

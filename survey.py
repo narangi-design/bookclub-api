@@ -1,24 +1,47 @@
-"""The Book of the Year survey's settings and pure helpers — vote tallying,
-tie detection, and the "which year was this book actually discussed in"
-heuristic used to build the yearly candidate list. Kept dependency-free so
-it can be unit tested the same way matching.py is; main.py and the survey
-scripts all take the year and deadlines from here."""
-from datetime import datetime, timedelta, timezone
+"""The Book of the Year survey: the current year's settings (read from the
+`surveys` table) and pure helpers — vote tallying, tie detection, and the
+"which year was this book actually discussed in" heuristic used to build the
+yearly candidate list. main.py and the survey scripts all take the year and
+deadlines from here."""
+from datetime import date, datetime, time, timedelta, timezone
 
-# Hardcoded for this year, see prepare_survey_candidates.py for how
-# survey_candidates gets populated before the survey opens.
-SURVEY_YEAR = 2026
 # The club lives on Moscow time: "до 8 января" means until the end of 8 Jan there
 # (a UTC 23:59 deadline showed up as 11 January on members' screens)
 MOSCOW_TZ = timezone(timedelta(hours=3), 'MSK')
-SURVEY_DEADLINE = datetime(2027, 1, 8, 23, 59, 59, tzinfo=MOSCOW_TZ)
-# A fixed date rather than "N days after finalizing", so it can be announced
-# in advance; finalize_survey.py stamps it on the survey_tiebreaks row
-TIEBREAK_DEADLINE = datetime(2027, 1, 10, 23, 59, 59, tzinfo=MOSCOW_TZ)
+
+# The usual dates, for a year's `surveys` row made by prepare_survey_candidates.py:
+# answers until 8 January, the «Книга года» second round (if any) until 10 January.
+# Both are fixed dates rather than "N days after finalizing", so they can be
+# announced in advance.
+DEFAULT_DEADLINE = (1, 8)
+DEFAULT_TIEBREAK_DEADLINE = (1, 10)
 
 
-def survey_is_closed() -> bool:
-    return datetime.now(timezone.utc) > SURVEY_DEADLINE
+def end_of_day(day: date) -> datetime:
+    """23:59:59 Moscow time on `day` — every survey deadline is the end of a day."""
+    return datetime.combine(day, time(23, 59, 59), tzinfo=MOSCOW_TZ)
+
+
+def default_deadlines(year: int) -> tuple[datetime, datetime]:
+    """(answers deadline, second-round deadline) for `year`'s survey, held in January of year + 1."""
+    return (end_of_day(date(year + 1, *DEFAULT_DEADLINE)),
+            end_of_day(date(year + 1, *DEFAULT_TIEBREAK_DEADLINE)))
+
+
+def current_survey(cursor) -> dict | None:
+    """The latest year's `surveys` row — {year, deadline, tiebreak_deadline,
+    opened_at} with the deadlines on Moscow time; None if there's none yet."""
+    cursor.execute('SELECT year, deadline, tiebreak_deadline, opened_at FROM surveys ORDER BY year DESC LIMIT 1')
+    row = cursor.fetchone()
+    if row is None:
+        return None
+    return {**row,
+            'deadline': row['deadline'].astimezone(MOSCOW_TZ),
+            'tiebreak_deadline': row['tiebreak_deadline'].astimezone(MOSCOW_TZ)}
+
+
+def survey_is_closed(survey: dict) -> bool:
+    return datetime.now(timezone.utc) > survey['deadline']
 
 
 def tally_votes(rows: list[tuple[int, str]]) -> dict[int, dict[str, int]]:
